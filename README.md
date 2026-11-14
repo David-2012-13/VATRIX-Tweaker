@@ -11,6 +11,7 @@
 ## 🚀 Despre Proiect
 
 **Vatrix Tweaker** este un instrument dezvoltat în Python și PySide6, creat pentru a optimiza performanța sistemului tău Windows, a elibera resurse hardware și a gestiona aplicațiile din sistem.
+Alaturate serverului de discord pentru mai multe noutati: https://discord.gg/h5E9zaD3RN
 
 ### 🌟 Funcționalități Principale
 * **Eliberare Memorie RAM:** Curăță memoria cache neutilizată printr-un singur click.
@@ -34,3 +35,4 @@
 ## 📜 Licență
 
 Acest proiect este distribuit sub licența **MIT LICENSE**. Consultați fișierul `LICENSE` pentru detalii.
+
