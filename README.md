@@ -1,20 +1,18 @@
 <div align="center">
 
-  <!-- Banner animat cu efect de scriere -->
-  <a href="https://github.com">
-    <img src="https://demolab.com⚡+VatrixTweaker+v1.3;🚀+Maximizează+FPS-ul+în+Jocuri;🕵️+Elimină+Lag-ul+și+Stutter-ul" alt="Typing SVG" />
-  </a>
+  <!-- Banner animat cu valuri (100% stabil pe GitHub) -->
+  <img src="https://vercel.app" width="100%" />
 
+  <!-- Iconițe / Badge-uri oficiale -->
   <p>
-    <img src="https://shields.io" />
-    <img src="https://shields.io" />
-    <img src="https://shields.io" />
+    <img src="https://shields.io" alt="Versiune" />
+    <img src="https://shields.io" alt="Windows" />
+    <img src="https://shields.io" alt="Status" />
   </p>
 
-  <!-- Linie animată -->
-  <img src="https://githubusercontent.com" width="100%">
-
 </div>
+
+---
 
 ## ✨ Ce este nou în **v1.3**?
 
@@ -51,9 +49,7 @@
   </tr>
 </table>
 
-<div align="center">
-  <img src="https://githubusercontent.com" width="100%">
-</div>
+---
 
 ## 📥 Cum îl folosești?
 
@@ -61,9 +57,7 @@
 2. 🛡️ Deschide aplicația cu **Run as Administrator**.
 3. ⚡ Aplică optimizările dorite sau pornește **Stutter Detective** dacă ai *frame drop-uri*.
 
----
-
 <div align="center">
-  <sub>Creat cu ❤️ de <b>@vatrixtweaker</b> • Nu uita să dai un ⭐ dacă te-a ajutat!</sub>
+  <img src="https://vercel.app" width="100%" />
+  <sub>Creat de <b>@vatrixtweaker</b> • Nu uita să dai un ⭐ dacă te-a ajutat!</sub>
 </div>
-Use code with caution.
