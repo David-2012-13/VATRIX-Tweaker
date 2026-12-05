@@ -1,38 +1,69 @@
-# ⚡ VATRIX TWEAKER v1.2
+<div align="center">
 
-> **Utilitar Open-Source de Optimizare pentru Windows 10 & 11**
+  <!-- Banner animat cu efect de scriere -->
+  <a href="https://github.com">
+    <img src="https://demolab.com⚡+VatrixTweaker+v1.3;🚀+Maximizează+FPS-ul+în+Jocuri;🕵️+Elimină+Lag-ul+și+Stutter-ul" alt="Typing SVG" />
+  </a>
 
-![Version](https://img.shields.io/badge/version-1.2-00dfd8?style=for-the-badge)
-![License](https://img.shields.io/badge/license-MIT-ff007f?style=for-the-badge)
-![Platform](https://img.shields.io/badge/platform-Windows-7928ca?style=for-the-badge)
+  <p>
+    <img src="https://shields.io" />
+    <img src="https://shields.io" />
+    <img src="https://shields.io" />
+  </p>
+
+  <!-- Linie animată -->
+  <img src="https://githubusercontent.com" width="100%">
+
+</div>
+
+## ✨ Ce este nou în **v1.3**?
+
+<table>
+  <tr>
+    <td width="50%">
+      <h3>📊 Monitor Hardware Live</h3>
+      <p>Grafice și senzori în timp real prin <b>LibreHardwareMonitor</b>, cu trecere automată pe valorile Windows dacă este nevoie.</p>
+    </td>
+    <td width="50%">
+      <h3>🕵️ Stutter Detective</h3>
+      <p>Captură locală de <b>60s (+10s extra)</b> care analizează CPU, RAM, discul și prinde procesele suspecte ce cauzează lag.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <h3>🚀 Optimizări Extinse</h3>
+      <p>Categorii dedicate pentru <b>CPU, GPU, RAM, Windows, Rețea, Stocare, Gaming, Securitate</b> și <b>Periferice</b>.</p>
+    </td>
+    <td width="50%">
+      <h3>⏪ Istoric & Revert</h3>
+      <p>Salvează automat tot ce modifici și îți permite să revii la valorile inițiale <b>per-rulare</b>, cu un singur click.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <h3>☀️ Temă Light</h3>
+      <p>Interfață nouă, curată și luminoasă, pe lângă modul Dark clasic.</p>
+    </td>
+    <td width="50%">
+      <h3>🎮 Tray & Game Booster</h3>
+      <p>Rulează în <b>System Tray</b>, face mentenanță periodică și activează <b>Game Booster</b> automat când intri în jocuri.</p>
+    </td>
+  </tr>
+</table>
+
+<div align="center">
+  <img src="https://githubusercontent.com" width="100%">
+</div>
+
+## 📥 Cum îl folosești?
+
+1. ⬇️ Descarcă **`VatrixTweaker_v1.3.exe`** din secțiunea [**Releases**](../../releases).
+2. 🛡️ Deschide aplicația cu **Run as Administrator**.
+3. ⚡ Aplică optimizările dorite sau pornește **Stutter Detective** dacă ai *frame drop-uri*.
 
 ---
 
-## 🚀 Despre Proiect
-
-**Vatrix Tweaker** este un instrument dezvoltat în Python și PySide6, creat pentru a optimiza performanța sistemului tău Windows, a elibera resurse hardware și a gestiona aplicațiile din sistem.
-Alaturate serverului de discord pentru mai multe noutati: https://discord.gg/h5E9zaD3RN
-
-### 🌟 Funcționalități Principale
-* **Eliberare Memorie RAM:** Curăță memoria cache neutilizată printr-un singur click.
-* **Management Startup:** Activează sau dezactivează rapid aplicațiile care pornesc odată cu Windows-ul.
-* **Manager de Pachete:** Integrat cu `winget` pentru instalarea și actualizarea rapidă a software-ului.
-* **Optimizări de Sistem:** Tweak-uri speciale pentru reducerea latenței în jocuri.
-
-> 💡 **Există mult mai multe funcții și optimizări integrate!** Pentru a le explora pe toate și a testa întregul potențial al aplicației, te invităm să descarci și să încerci versiunea completă `Vatrix.exe`.
-
----
-
-## 🛠️ Cum se deschide / rula aplicația
-
-1. Descărcați cea mai recentă versiune executabilă (`Vatrix.exe`) din secțiunea **Releases**.
-2. Rulați fișierul `Vatrix.exe`.
-   > ⚠️ **Notă:** Dacă apare avertismentul *Windows SmartScreen*, apăsați pe **"More info"** ("Mai multe informații") și apoi pe **"Run anyway"** ("Rulați oricum").
-3. Pentru aplicațiile care modifică setări de sistem, rulați aplicația ca **Administrator** (Click dreapta ➔ *Run as Administrator*).
-
----
-
-## 📜 Licență
-
-Acest proiect este distribuit sub licența **MIT LICENSE**. Consultați fișierul `LICENSE` pentru detalii.
-
+<div align="center">
+  <sub>Creat cu ❤️ de <b>@vatrixtweaker</b> • Nu uita să dai un ⭐ dacă te-a ajutat!</sub>
+</div>
+Use code with caution.
