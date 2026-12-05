@@ -1,12 +1,16 @@
 <div align="center">
 
-  <!-- Banner animat cu valuri (100% stabil pe GitHub) -->
-  <img src="https://vercel.app" width="100%" />
+  <!-- Înlocuiește "logo.png" cu link-ul generat de GitHub dacă ai tras poza direct în editor -->
+  <img src="logo.png" alt="VatrixTweaker Logo" width="140" />
 
-  <!-- Iconițe / Badge-uri oficiale -->
+  <h1>⚡ VatrixTweaker v1.3</h1>
+  <p><b>Optimizare Windows • FPS Boost • Monitorizare Hardware Live</b></p>
+
   <p>
-    <img src="https://shields.io" alt="Versiune" />
-    <img src="https://shields.io" alt="Windows" />
+    <a href="../../releases">
+      <img src="https://shields.io" alt="Download" />
+    </a>
+    <img src="https://shields.io" alt="OS" />
     <img src="https://shields.io" alt="Status" />
   </p>
 
@@ -57,7 +61,8 @@
 2. 🛡️ Deschide aplicația cu **Run as Administrator**.
 3. ⚡ Aplică optimizările dorite sau pornește **Stutter Detective** dacă ai *frame drop-uri*.
 
+---
+
 <div align="center">
-  <img src="https://vercel.app" width="100%" />
   <sub>Creat de <b>@vatrixtweaker</b> • Nu uita să dai un ⭐ dacă te-a ajutat!</sub>
 </div>
