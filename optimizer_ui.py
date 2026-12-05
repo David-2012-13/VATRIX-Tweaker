@@ -5,16 +5,22 @@ import os
 import platform
 import sys
 import time
+import uuid
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import (
+    QAbstractAnimation,
+    QDateTime,
     QEasingCurve,
+    QFileInfo,
     QObject,
     QPoint,
     QPointF,
     Property,
-    QParallelAnimationGroup,
     QPropertyAnimation,
     QRectF,
     QSettings,
@@ -33,11 +39,14 @@ from PySide6.QtGui import (
     QConicalGradient,
     QDesktopServices,
     QIcon,
+    QKeySequence,
     QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QRadialGradient,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -47,6 +56,7 @@ from PySide6.QtWidgets import (
     QGraphicsOpacityEffect,
     QGridLayout,
     QHBoxLayout,
+    QFileIconProvider,
     QLabel,
     QMainWindow,
     QListWidget,
@@ -56,6 +66,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QScrollBar,
     QSizePolicy,
     QStackedLayout,
     QStyle,
@@ -66,13 +77,17 @@ from PySide6.QtWidgets import (
 
 from optimizer import (
     apply_profile,
-    get_hardware_info,
+    apply_profile_with_undo,
+    OptimizationRestoreResult,
+    OptimizationRun,
+    restore_optimization_run,
     get_system_specs,
     clean_browser_cache,
     cleanup_update_residue,
     detect_optimization_drift,
     flush_ram,
     get_battery_status,
+    get_disk_health,
     get_available_profiles,
     get_memory_status,
     get_optimization_state,
@@ -88,14 +103,46 @@ from optimizer import (
     launch_startup_app,
     close_startup_app,
     open_windows_uninstaller_panel,
+    run_latency_benchmark,
+    DEFAULT_GAME_PROCESSES,
+    get_running_game_processes,
+    get_active_power_scheme,
+    activate_game_power_boost,
+    restore_power_scheme,
 )
 from installed_apps import (
     InstalledApplication,
     get_installed_applications,
     launch_uninstaller,
 )
-from temp_cleanup import estimate_temp_cleanup, format_byte_size, purge_temp_files
+from temp_cleanup import (
+    TempCleanupResult,
+    estimate_temp_cleanup,
+    format_byte_size,
+    purge_temp_files,
+)
 from system_scan import capture_system_snapshot
+from hardware_monitor import (
+    HardwareMonitorError,
+    HardwareSensorProcess,
+    HardwareSnapshot,
+    SensorReading,
+    TelemetryHistory,
+    collect_basic_snapshot,
+    find_sensor,
+    resolve_sensor_helper,
+)
+from stutter_diagnostics import (
+    StutterCapture,
+    StutterDiagnostics,
+    StutterSample,
+    analyze_stutter_capture,
+)
+from optimization_history import (
+    append_optimization_history,
+    load_optimization_history,
+    mark_optimization_history_reverted,
+)
 from dashboard_theme import (
     ACCENT_BLUE,
     ACCENT_BLUE_LIGHT,
@@ -159,12 +206,239 @@ ACTION_LABELS_EN = {
     "widgets": "Disable Windows Widgets",
     "notifications": "Disable notifications",
     "web_search": "Disable web results in Start search",
+    "copilot_widgets_bing": "Remove Copilot, Widgets and Bing Search",
     "remove_bloatware": "Remove optional Windows apps (bloatware)",
     "remove_edge": "Uninstall Microsoft Edge",
     "hags": "Enable hardware-accelerated GPU scheduling",
+    "msi_mode": "Enable MSI Mode for GPU interrupts",
     "telemetry": "Disable Windows telemetry",
     "prefetch": "Clean the Prefetch cache",
-    "nagle": "Optimize network latency (Nagle)",
+    "nagle": "Network Gaming Mode: disable Nagle and network throttling",
+    "spectre_meltdown": "Spectre & Meltdown Mitigations: disable CPU protections",
+    "core_parking": "Core Parking: keep all processor cores available",
+    "deeper_cleanup": "Advanced cleanup (Windows.old, dumps, CBS logs)",
+    "clear_d3dshader_cache": "Clear Direct3D shader cache",
+    "disable_nvidia_telemetry": "Disable NVIDIA telemetry",
+    "disable_nvidia_ansel": "Disable NVIDIA Ansel overlay",
+    "disable_nvidia_shadowplay": "Disable NVIDIA ShadowPlay instant replay",
+    "disable_amd_relive": "Disable AMD ReLive / Radeon Overlay",
+    "disable_amd_telemetry": "Disable AMD telemetry",
+    "clear_amd_shader_cache": "Clear AMD shader cache",
+    "disable_intel_telemetry": "Disable Intel telemetry",
+    "clear_intel_shader_cache": "Clear Intel shader cache",
+    "enable_ultimate_performance": "Enable Ultimate Performance plan",
+    "disable_power_throttling": "Disable Power Throttling",
+    "disable_fullscreen_optimizations": "Disable Fullscreen Optimizations",
+    "clear_gpu_shader_caches": "Clear GPU shader caches (D3D + vendor)",
+    "enable_trim": "Enable TRIM for SSD",
+    "disable_lastaccess_timestamp": "Disable last-access file timestamp",
+    "disable_8dot3_names": "Disable 8.3 file names",
+    "empty_recycle_bin": "Empty Recycle Bin",
+    "disable_windows_spotlight": "Disable Windows Spotlight",
+    "disable_search_highlights": "Disable Windows search highlights",
+    "show_file_extensions": "Show file extensions in File Explorer",
+    "disable_recent_items_tracking": "Stop tracking recent files in Start and Explorer",
+    "clear_clipboard_history": "Clear clipboard history",
+    "disable_remote_assistance": "Disable Remote Assistance",
+    "disable_smbv1": "Disable SMBv1",
+    "set_dns_cloudflare": "Set DNS to Cloudflare (1.1.1.1)",
+    "disable_ipv6": "Disable IPv6",
+}
+
+ACTION_IMPACT = {
+    "power_plan": "high",
+    "hibernate": "minor",
+    "transparency": "minor",
+    "shadows": "minor",
+    "animations": "medium",
+    "background_apps": "medium",
+    "startup_delay": "medium",
+    "temp_cleanup": "minor",
+    "search_indexing": "medium",
+    "search_indexing_on": "minor",
+    "sysmain": "medium",
+    "menu_delay": "minor",
+    "visual_effects": "medium",
+    "taskbar_animations": "minor",
+    "window_animations": "minor",
+    "game_mode": "medium",
+    "gamebar": "minor",
+    "background": "medium",
+    "updates": "minor",
+    "copilot_widgets_bing": "minor",
+    "msi_mode": "medium",
+    "nagle": "medium",
+    "spectre_meltdown": "high",
+    "core_parking": "high",
+    "widgets": "minor",
+    "notifications": "minor",
+    "web_search": "minor",
+    "remove_bloatware": "medium",
+    "remove_edge": "medium",
+    "hags": "medium",
+    "telemetry": "minor",
+    "prefetch": "minor",
+    "deeper_cleanup": "medium",
+    "clear_d3dshader_cache": "minor",
+    "disable_nvidia_telemetry": "minor",
+    "disable_nvidia_ansel": "minor",
+    "disable_nvidia_shadowplay": "minor",
+    "disable_amd_relive": "minor",
+    "disable_amd_telemetry": "minor",
+    "clear_amd_shader_cache": "minor",
+    "disable_intel_telemetry": "minor",
+    "clear_intel_shader_cache": "minor",
+    "disable_vbs": "high",
+    "disable_dynamic_tick": "medium",
+    "win32_priority": "medium",
+    "disable_gamedvr": "minor",
+    "disable_memory_compression": "medium",
+    "dism_cleanup": "minor",
+    "clean_update_cache": "minor",
+    "rebuild_icon_cache": "minor",
+    "flush_dns": "minor",
+    "tcp_autotuning": "medium",
+    "disable_tips": "minor",
+    "disable_activity_history": "minor",
+    "disable_fast_startup": "medium",
+    "disable_cortana": "minor",
+    "enable_ultimate_performance": "high",
+    "disable_power_throttling": "medium",
+    "disable_fullscreen_optimizations": "minor",
+    "clear_gpu_shader_caches": "minor",
+    "enable_trim": "minor",
+    "disable_lastaccess_timestamp": "minor",
+    "disable_8dot3_names": "minor",
+    "empty_recycle_bin": "minor",
+    "disable_windows_spotlight": "minor",
+    "disable_search_highlights": "minor",
+    "show_file_extensions": "minor",
+    "disable_recent_items_tracking": "minor",
+    "clear_clipboard_history": "minor",
+    "disable_remote_assistance": "medium",
+    "disable_smbv1": "medium",
+    "set_dns_cloudflare": "medium",
+    "disable_ipv6": "medium",
+}
+
+IMPACT_LABELS = {
+    "minor": ("Impact minor", "Minor impact"),
+    "medium": ("Impact mediu", "Medium impact"),
+    "high": ("Impact ridicat", "High impact"),
+}
+
+IMPACT_SHORT = {
+    "minor": ("Minor", "Minor"),
+    "medium": ("Mediu", "Medium"),
+    "high": ("Ridicat", "High"),
+}
+
+IMPACT_COLORS = {
+    "minor": "#2fbf71",
+    "medium": "#d99a00",
+    "high": "#e5484d",
+}
+
+CATEGORY_LABELS = {
+    "cpu": ("Procesor", "Processor"),
+    "gpu": ("Placă video", "Graphics"),
+    "memory": ("Memorie", "Memory"),
+    "windows": ("Windows", "Windows"),
+    "internet": ("Internet & Rețea", "Internet & Network"),
+    "storage": ("Stocare & Curățare", "Storage & Cleanup"),
+    "gaming": ("Gaming", "Gaming"),
+    "security": ("Securitate", "Security"),
+    "peripherals": ("Periferice", "Peripherals"),
+    "general": ("General", "General"),
+}
+
+CATEGORY_ORDER = [
+    "cpu",
+    "gpu",
+    "memory",
+    "windows",
+    "internet",
+    "storage",
+    "gaming",
+    "security",
+    "peripherals",
+    "general",
+]
+
+ACTION_CATEGORIES = {
+    "power_plan": "cpu",
+    "hibernate": "cpu",
+    "core_parking": "cpu",
+    "win32_priority": "cpu",
+    "disable_dynamic_tick": "cpu",
+    "hags": "gpu",
+    "clear_d3dshader_cache": "gpu",
+    "disable_nvidia_telemetry": "gpu",
+    "disable_nvidia_ansel": "gpu",
+    "disable_nvidia_shadowplay": "gpu",
+    "disable_amd_relive": "gpu",
+    "disable_amd_telemetry": "gpu",
+    "clear_amd_shader_cache": "gpu",
+    "disable_intel_telemetry": "gpu",
+    "clear_intel_shader_cache": "gpu",
+    "sysmain": "memory",
+    "background_apps": "memory",
+    "disable_memory_compression": "memory",
+    "transparency": "windows",
+    "shadows": "windows",
+    "animations": "windows",
+    "startup_delay": "windows",
+    "menu_delay": "windows",
+    "visual_effects": "windows",
+    "taskbar_animations": "windows",
+    "window_animations": "windows",
+    "copilot_widgets_bing": "windows",
+    "widgets": "windows",
+    "notifications": "windows",
+    "remove_bloatware": "windows",
+    "remove_edge": "windows",
+    "disable_tips": "windows",
+    "disable_activity_history": "windows",
+    "disable_fast_startup": "windows",
+    "disable_cortana": "windows",
+    "search_indexing": "windows",
+    "search_indexing_on": "windows",
+    "updates": "windows",
+    "nagle": "internet",
+    "flush_dns": "internet",
+    "tcp_autotuning": "internet",
+    "web_search": "internet",
+    "temp_cleanup": "storage",
+    "prefetch": "storage",
+    "dism_cleanup": "storage",
+    "clean_update_cache": "storage",
+    "rebuild_icon_cache": "storage",
+    "deeper_cleanup": "storage",
+    "game_mode": "gaming",
+    "gamebar": "gaming",
+    "background": "gaming",
+    "disable_gamedvr": "gaming",
+    "spectre_meltdown": "security",
+    "disable_vbs": "security",
+    "telemetry": "security",
+    "msi_mode": "peripherals",
+    "enable_ultimate_performance": "cpu",
+    "disable_power_throttling": "cpu",
+    "disable_fullscreen_optimizations": "gpu",
+    "clear_gpu_shader_caches": "gpu",
+    "enable_trim": "storage",
+    "disable_lastaccess_timestamp": "storage",
+    "disable_8dot3_names": "storage",
+    "empty_recycle_bin": "storage",
+    "disable_windows_spotlight": "windows",
+    "disable_search_highlights": "windows",
+    "show_file_extensions": "windows",
+    "disable_recent_items_tracking": "windows",
+    "clear_clipboard_history": "windows",
+    "disable_remote_assistance": "security",
+    "disable_smbv1": "security",
+    "set_dns_cloudflare": "internet",
+    "disable_ipv6": "internet",
 }
 
 SERVICES_CATALOG = [
@@ -234,9 +508,76 @@ SERVICES_CATALOG = [
 ]
 
 
+class QSwitch(QWidget):
+    toggled = Signal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._checked = False
+        self._offset = 0.0
+        self._anim = QPropertyAnimation(self, b"offset", self)
+        self._anim.setDuration(160)
+        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(46, 24)
+
+    def isChecked(self) -> bool:
+        return self._checked
+
+    def setChecked(self, checked: bool) -> None:
+        checked = bool(checked)
+        if checked == self._checked:
+            return
+        self._checked = checked
+        self._anim.stop()
+        self._anim.setStartValue(self._offset)
+        self._anim.setEndValue(1.0 if checked else 0.0)
+        self._anim.start()
+        self.update()
+        self.toggled.emit(checked)
+
+    def _get_offset(self) -> float:
+        return self._offset
+
+    def _set_offset(self, value: float) -> None:
+        self._offset = value
+        self.update()
+
+    offset = Property(float, _get_offset, _set_offset)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setChecked(not self._checked)
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        track_h = 20.0
+        track = QRectF(0, (h - track_h) / 2, w, track_h)
+        t = max(0.0, min(1.0, self._offset))
+        off = QColor("#c7cfda")
+        on = QColor("#2fbf71")
+        blended = QColor(
+            int(off.red() * (1 - t) + on.red() * t),
+            int(off.green() * (1 - t) + on.green() * t),
+            int(off.blue() * (1 - t) + on.blue() * t),
+        )
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(blended))
+        p.drawRoundedRect(track, track_h / 2, track_h / 2)
+        d = 16.0
+        kx = track.left() + 2 + (track.width() - d - 4) * t
+        ky = track.top() + (track.height() - d) / 2
+        p.setBrush(QBrush(QColor("#ffffff")))
+        p.drawEllipse(QRectF(kx, ky, d, d))
+        p.end()
+
+
 class OptimizerWorker(QObject):
     progress = Signal(int, int, str, str)
-    finished = Signal(list)
+    finished = Signal(object)
     failed = Signal(str)
 
     def __init__(self, profile: str, selected: list[str]) -> None:
@@ -246,9 +587,11 @@ class OptimizerWorker(QObject):
 
     def run(self) -> None:
         try:
-            results = apply_profile(self.profile, self.selected, self.progress.emit)
+            run = apply_profile_with_undo(
+                self.profile, self.selected, self.progress.emit
+            )
             try:
-                self.finished.emit(results)
+                self.finished.emit(run)
             except RuntimeError:
                 pass
         except Exception as exc:  # pragma: no cover - defensive UI boundary
@@ -296,6 +639,208 @@ class BackgroundTaskWorker(QObject):
                 self.failed.emit(str(exc))
             except RuntimeError:
                 pass
+
+
+class HardwareMonitorWorker(QThread):
+    sample_ready = Signal(object)
+    status_changed = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, resource_root: Path, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._resource_root = resource_root
+        self._stop_event = Event()
+        self._sensor_process: HardwareSensorProcess | None = None
+
+    def stop_monitoring(self) -> None:
+        self._stop_event.set()
+        if self._sensor_process is not None:
+            self._sensor_process.stop()
+
+    def run(self) -> None:
+        try:
+            import psutil
+        except ImportError as exc:
+            self.failed.emit(f"psutil is unavailable: {exc}")
+            return
+
+        sensor_helper = resolve_sensor_helper(self._resource_root)
+        if sensor_helper is None:
+            self.status_changed.emit(
+                "fallback: LibreHardwareMonitor helper is missing; using Windows metrics."
+            )
+        else:
+            try:
+                self._sensor_process = HardwareSensorProcess(sensor_helper)
+                self._sensor_process.start()
+                self.status_changed.emit("connected")
+            except HardwareMonitorError as exc:
+                self._sensor_process = None
+                self.status_changed.emit(f"fallback: {exc}")
+
+        previous_io = None
+        previous_time = None
+        try:
+            while not self._stop_event.is_set():
+                snapshot, previous_io, previous_time = collect_basic_snapshot(
+                    previous_io=previous_io,
+                    previous_time=previous_time,
+                    psutil_module=psutil,
+                )
+                sensors: tuple[SensorReading, ...] = ()
+                if self._sensor_process is not None:
+                    try:
+                        sensors = self._sensor_process.read_sample()
+                    except HardwareMonitorError as exc:
+                        self._sensor_process.stop()
+                        self._sensor_process = None
+                        self.status_changed.emit(f"fallback: {exc}")
+                self.sample_ready.emit(replace(snapshot, sensors=sensors))
+                if self._sensor_process is None:
+                    self._stop_event.wait(2.0)
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self.failed.emit(f"Hardware telemetry failed: {exc}")
+        finally:
+            if self._sensor_process is not None:
+                self._sensor_process.stop()
+                self._sensor_process = None
+
+
+class StutterDiagnosticsWorker(QThread):
+    sample_ready = Signal(object)
+    capture_ready = Signal(object)
+    capture_progress = Signal(int, int)
+    failed = Signal(str)
+
+    def __init__(
+        self, recorder: StutterDiagnostics, parent: QObject | None = None
+    ) -> None:
+        super().__init__(parent)
+        self._recorder = recorder
+        self._stop_event = Event()
+
+    def stop_monitoring(self) -> None:
+        self._stop_event.set()
+
+    def run(self) -> None:
+        try:
+            while not self._stop_event.is_set():
+                started = time.monotonic()
+                sample = self._recorder.sample()
+                capture = self._recorder.record(sample)
+                self.sample_ready.emit(sample)
+                progress = self._recorder.capture_progress
+                if progress is not None:
+                    self.capture_progress.emit(*progress)
+                if capture is not None:
+                    self.capture_ready.emit(capture)
+                self._stop_event.wait(max(0.0, 1.0 - (time.monotonic() - started)))
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self.failed.emit(f"Stutter diagnostics failed: {exc}")
+
+
+class TelemetryChart(QWidget):
+    def __init__(
+        self,
+        line_color: str,
+        maximum: float | None = 100.0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._line_color = QColor(line_color)
+        self._maximum = maximum
+        self._history = TelemetryHistory(90)
+        self.setMinimumHeight(54)
+        self.setMaximumHeight(72)
+
+    def add_sample(self, value: float | None) -> None:
+        self._history.append(value)
+        self.update()
+
+    def paintEvent(self, event: Any) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        plot = QRectF(self.rect()).adjusted(2, 4, -2, -4)
+        if plot.width() <= 0 or plot.height() <= 0:
+            return
+
+        grid_color = self.palette().color(self.foregroundRole())
+        grid_color.setAlpha(36)
+        painter.setPen(QPen(grid_color, 1))
+        for row in (0.25, 0.5, 0.75):
+            y = plot.top() + plot.height() * row
+            painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+
+        values = self._history.values()
+        if not values:
+            return
+        maximum = self._maximum
+        if maximum is None:
+            valid = [value for value in values if value is not None]
+            maximum = max(valid, default=1.0) * 1.15
+        maximum = max(maximum, 1.0)
+
+        pen = QPen(self._line_color, 2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        path = QPainterPath()
+        has_point = False
+        for index, value in enumerate(values):
+            if value is None:
+                has_point = False
+                continue
+            x = (
+                plot.left()
+                if len(values) == 1
+                else plot.left() + plot.width() * index / (len(values) - 1)
+            )
+            fraction = max(0.0, min(1.0, value / maximum))
+            y = plot.bottom() - plot.height() * fraction
+            if has_point:
+                path.lineTo(x, y)
+            else:
+                path.moveTo(x, y)
+            has_point = True
+        painter.drawPath(path)
+
+
+class HardwareMetricCard(QFrame):
+    def __init__(
+        self,
+        title: str,
+        line_color: str,
+        maximum: float | None = 100.0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent, objectName="glassCard")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setMinimumHeight(176)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(4)
+
+        self.title_label = QLabel(title, objectName="cardTitle")
+        self.value_label = QLabel("—", objectName="cardBigStat")
+        self.detail_label = QLabel("Se așteaptă date...", objectName="muted")
+        self.detail_label.setWordWrap(True)
+        self.chart = TelemetryChart(line_color, maximum)
+        layout.addWidget(self.title_label)
+        layout.addWidget(self.value_label)
+        layout.addWidget(self.detail_label)
+        layout.addWidget(self.chart, 1)
+
+    def update_metric(
+        self,
+        value_text: str,
+        detail_text: str,
+        chart_value: float | None,
+    ) -> None:
+        self.value_label.setText(value_text)
+        self.detail_label.setText(detail_text)
+        self.chart.add_sample(chart_value)
 
 
 class BackgroundTaskDispatcher(QObject):
@@ -351,9 +896,9 @@ class WingetWorker(QObject):
 
 
 class ThemeTransitionOverlay(QWidget):
-    """Covers the window with a snapshot of the old theme and fades out smoothly."""
+    """Covers the window with a snapshot of the old theme and fades out quickly."""
 
-    def __init__(self, parent: QWidget, old_pixmap: QPixmap, duration: int = 180) -> None:
+    def __init__(self, parent: QWidget, old_pixmap: QPixmap, duration: int = 110) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.pixmap = old_pixmap
@@ -378,45 +923,73 @@ class ThemeTransitionOverlay(QWidget):
 
 
 class SmoothScrollArea(QScrollArea):
-    """QScrollArea with butter-smooth animated wheel scrolling."""
+    """Animate mouse-wheel and touchpad scrolling without losing wheel input."""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._target_value = 0
-        self._anim = QPropertyAnimation(self.verticalScrollBar(), b"value", self)
-        self._anim.setDuration(210)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._scroll_anim = QPropertyAnimation(self.verticalScrollBar(), b"value", self)
+        self._scroll_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
     def wheelEvent(self, event: Any) -> None:
-        delta = event.angleDelta().y()
-        if delta == 0:
-            super().wheelEvent(event)
+        if _animate_wheel_scroll(self._scroll_anim, self.verticalScrollBar(), event):
+            event.accept()
             return
+        super().wheelEvent(event)
 
-        steps = -delta / 120.0
-        step_distance = 110
-        current_val = self.verticalScrollBar().value()
 
-        if self._anim.state() == QPropertyAnimation.State.Running:
-            base_val = self._target_value
-        else:
-            base_val = current_val
+class SmoothListWidget(QListWidget):
+    """QListWidget with the same animated wheel and touchpad scrolling."""
 
-        min_val = self.verticalScrollBar().minimum()
-        max_val = self.verticalScrollBar().maximum()
-        self._target_value = int(max(min_val, min(max_val, base_val + steps * step_distance)))
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._scroll_anim = QPropertyAnimation(self.verticalScrollBar(), b"value", self)
+        self._scroll_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
-        self._anim.stop()
-        self._anim.setStartValue(current_val)
-        self._anim.setEndValue(self._target_value)
-        self._anim.start()
-        event.accept()
+    def wheelEvent(self, event: Any) -> None:
+        if _animate_wheel_scroll(self._scroll_anim, self.verticalScrollBar(), event):
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
+def _animate_wheel_scroll(
+    animation: QPropertyAnimation, scrollbar: QScrollBar, event: Any
+) -> bool:
+    pixel_delta = event.pixelDelta().y()
+    if pixel_delta:
+        delta = pixel_delta * 0.65
+        duration = 140
+    else:
+        angle_delta = event.angleDelta().y()
+        if not angle_delta:
+            return False
+        delta = angle_delta * 0.65
+        duration = 260
+
+    current_value = scrollbar.value()
+    animation_running = animation.state() == QAbstractAnimation.State.Running
+    pending_target = animation.endValue()
+    base_value = (
+        int(pending_target)
+        if animation_running
+        else current_value
+    )
+    target = max(
+        scrollbar.minimum(),
+        min(scrollbar.maximum(), round(base_value - delta)),
+    )
+    animation.stop()
+    animation.setDuration(duration)
+    animation.setStartValue(current_value)
+    animation.setEndValue(target)
+    animation.start()
+    return True
 
 
 class AnimatedPageHost(QFrame):
-    """Hosts pages using QStackedLayout: guarantees EXACTLY ONE page is visible at any time."""
+    """Hosts pages in a stack so exactly one page is visible at a time."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -424,19 +997,21 @@ class AnimatedPageHost(QFrame):
         self.stack.setContentsMargins(0, 0, 0, 0)
         self.stack.setStackingMode(QStackedLayout.StackingMode.StackOne)
         self.current: QWidget | None = None
-        self._transition_animation: QParallelAnimationGroup | None = None
-        self._transition_page: QWidget | None = None
-        self._transition_opacity_effect: QGraphicsOpacityEffect | None = None
+        self._transition_animation = QPropertyAnimation(self, b"pos", self)
+        self._transition_animation.setDuration(180)
+        self._transition_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._transition_animation.finished.connect(self._finish_page_transition)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
 
-    def show_page(self, page: QWidget, direction: int = 1, animate: bool = True) -> None:
+    def show_page(
+        self, page: QWidget, animate: bool = True, direction: int = 1
+    ) -> None:
         previous = self.current
-        self._clear_page_transition()
+        self._transition_animation.stop()
 
         if self.stack.indexOf(page) == -1:
             self.stack.addWidget(page)
 
-        # Force every other page in the host to hide immediately so they can NEVER overlap
         for i in range(self.stack.count()):
             w = self.stack.widget(i)
             if w is not page:
@@ -447,67 +1022,69 @@ class AnimatedPageHost(QFrame):
         page.setGeometry(self.rect())
         page.show()
         page.raise_()
-        if animate and previous is not None and previous is not page and self.isVisible():
-            end_geometry = self.rect()
-            start_geometry = end_geometry.adjusted(18, 18, -18, -18).translated(
-                0, 12 * (1 if direction >= 0 else -1)
-            )
-            page.setGeometry(start_geometry)
 
-            opacity_effect = QGraphicsOpacityEffect(page)
-            opacity_effect.setOpacity(0.0)
-            page.setGraphicsEffect(opacity_effect)
+        if animate and previous is not None and previous is not page and self.width() > 0:
+            offset = max(16, min(26, self.width() // 45))
+            start = QPoint(offset if direction >= 0 else -offset, 0)
+            page.move(start)
+            self._transition_animation.setTargetObject(page)
+            self._transition_animation.setStartValue(start)
+            self._transition_animation.setEndValue(QPoint(0, 0))
+            self._transition_animation.start()
+        else:
+            page.move(0, 0)
 
-            animation = QParallelAnimationGroup(self)
-            geometry_animation = QPropertyAnimation(page, b"geometry", animation)
-            geometry_animation.setDuration(220)
-            geometry_animation.setStartValue(start_geometry)
-            geometry_animation.setEndValue(end_geometry)
-            geometry_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-            opacity_animation = QPropertyAnimation(
-                opacity_effect, b"opacity", animation
-            )
-            opacity_animation.setDuration(175)
-            opacity_animation.setStartValue(0.0)
-            opacity_animation.setEndValue(1.0)
-            opacity_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-            animation.finished.connect(lambda: self._finish_page_transition(page, animation))
-            self._transition_page = page
-            self._transition_animation = animation
-            self._transition_opacity_effect = opacity_effect
-            animation.start()
-
-    def _clear_page_transition(self) -> None:
-        animation = self._transition_animation
-        page = self._transition_page
-        opacity_effect = self._transition_opacity_effect
-        self._transition_animation = None
-        self._transition_page = None
-        self._transition_opacity_effect = None
-        if animation is not None:
-            animation.stop()
-            animation.deleteLater()
-        if page is not None:
-            page.setGeometry(self.rect())
-            page.setGraphicsEffect(None)
-
-    def _finish_page_transition(
-        self, page: QWidget, animation: QParallelAnimationGroup
-    ) -> None:
-        if self._transition_animation is not animation:
-            return
-        self._transition_animation = None
-        self._transition_page = None
-        opacity_effect = self._transition_opacity_effect
-        self._transition_opacity_effect = None
-        page.setGeometry(self.rect())
-        page.setGraphicsEffect(None)
-        animation.deleteLater()
+    def _finish_page_transition(self) -> None:
+        if self.current is not None:
+            self.current.move(0, 0)
 
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
         if self.current is not None:
+            self._transition_animation.stop()
             self.current.setGeometry(self.rect())
+
+
+def _animate_profile_cards(
+    cards: list[QWidget],
+) -> list[tuple[QPropertyAnimation, QWidget]]:
+    animations: list[tuple[QPropertyAnimation, QWidget]] = []
+    for card in cards:
+        effect = QGraphicsOpacityEffect(card)
+        effect.setOpacity(0.45)
+        card.setGraphicsEffect(effect)
+        animation = QPropertyAnimation(effect, b"opacity", card)
+        animation.setDuration(150)
+        animation.setStartValue(0.45)
+        animation.setEndValue(1.0)
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.finished.connect(
+            lambda target=card, opacity_effect=effect: QTimer.singleShot(
+                0,
+                lambda: _clear_profile_card_effect(target, opacity_effect),
+            )
+        )
+        animations.append((animation, card))
+        animation.start()
+    return animations
+
+
+def _clear_profile_card_effect(card: QWidget, effect: QGraphicsOpacityEffect) -> None:
+    try:
+        if card.graphicsEffect() is effect:
+            card.setGraphicsEffect(None)
+    except RuntimeError:
+        pass
+
+
+def _stop_profile_card_animations(
+    animations: list[tuple[QPropertyAnimation, QWidget]],
+) -> None:
+    for animation, card in animations:
+        animation.stop()
+        if card.graphicsEffect() is animation.targetObject():
+            card.setGraphicsEffect(None)
+    animations.clear()
 
 
 class IntroLogoWidget(QWidget):
@@ -521,20 +1098,41 @@ class IntroLogoWidget(QWidget):
     def __init__(self, is_dark: bool = True, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.is_dark = is_dark
-        self.setFixedSize(260, 260)
+        self.setMinimumSize(360, 360)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._angle1 = 0.0
         self._angle2 = 180.0
         self._pulse_phase = 0.0
+        self._intro_scale = 0.55
+        self._intro_rotation = 0.0
 
         self.update_pixmap()
 
         self._timer = QTimer(self)
-        self._timer.setInterval(25)  # ~40 FPS butter smooth
+        self._timer.setInterval(33)
         self._timer.timeout.connect(self._on_tick)
         self._timer.start()
 
+    def get_intro_scale(self) -> float:
+        return self._intro_scale
+
+    def set_intro_scale(self, value: float) -> None:
+        self._intro_scale = max(0.0, float(value))
+        self.update()
+
+    introScale = Property(float, get_intro_scale, set_intro_scale)
+
+    def get_intro_rotation(self) -> float:
+        return self._intro_rotation
+
+    def set_intro_rotation(self, value: float) -> None:
+        self._intro_rotation = float(value)
+        self.update()
+
+    introRotation = Property(float, get_intro_rotation, set_intro_rotation)
+
     def update_pixmap(self) -> None:
-        name = "VATRIXTweaker-logo-white.png" if self.is_dark else "VATRIXTweaker-logo-black.png"
+        name = "VT-logo.png"
         self.pixmap = QPixmap(str(ROOT / name))
 
     def set_dark_mode(self, is_dark: bool) -> None:
@@ -556,6 +1154,10 @@ class IntroLogoWidget(QWidget):
         cx = self.width() / 2.0
         cy = self.height() / 2.0
         pulse = (math.sin(self._pulse_phase) + 1.0) / 2.0  # 0.0 to 1.0
+        painter.translate(cx, cy)
+        painter.scale(self._intro_scale, self._intro_scale)
+        painter.rotate(self._intro_rotation)
+        painter.translate(-cx, -cy)
 
         if self.is_dark:
             # 1. Ambient breathing backdrop glow
@@ -805,7 +1407,7 @@ class CustomTitleBar(QWidget):
         # Brand icon
         self.logo_lbl = QLabel()
         self.logo_lbl.setFixedSize(18, 18)
-        logo_name = "VATRIXTweaker-logo-white.png" if getattr(self.win, "dark_mode", True) else "VATRIXTweaker-logo-black.png"
+        logo_name = "VT-logo.png"
         pix = QPixmap(str(ROOT / logo_name))
         if not pix.isNull():
             self.logo_lbl.setPixmap(pix.scaled(18, 18, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
@@ -834,7 +1436,7 @@ class CustomTitleBar(QWidget):
 
         self.btn_close = TitleBarButton("close", self)
         self.btn_close.setToolTip(self.win.tr("Închide", "Close"))
-        self.btn_close.clicked.connect(self.win.close)
+        self.btn_close.clicked.connect(self.win.close_animated)
         ctrl_box.addWidget(self.btn_close, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         layout.addLayout(ctrl_box)
@@ -858,7 +1460,7 @@ class CustomTitleBar(QWidget):
             }}
         """)
         if hasattr(self, "logo_lbl"):
-            logo_name = "VATRIXTweaker-logo-white.png" if is_dark else "VATRIXTweaker-logo-black.png"
+            logo_name = "VT-logo.png"
             pix = QPixmap(str(ROOT / logo_name))
             if not pix.isNull():
                 self.logo_lbl.setPixmap(pix.scaled(18, 18, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
@@ -884,6 +1486,15 @@ class CustomTitleBar(QWidget):
                 self.btn_max.set_maximized(False)
             self.win.move(event.globalPosition().toPoint() - self._drag_pos)
             event.accept()
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.win._snap_to_top_if_needed(event.globalPosition().toPoint())
+            if hasattr(self, "_drag_pos"):
+                del self._drag_pos
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: Any) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -911,7 +1522,7 @@ class SidebarNavButton(QPushButton):
         self._hover_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._selection_animation = QPropertyAnimation(self, b"selectionProgress", self)
         self._selection_animation.setDuration(210)
-        self._selection_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._selection_animation.setEasingCurve(QEasingCurve.Type.OutBack)
 
     def get_hover_progress(self) -> float:
         return self._hover_progress
@@ -970,13 +1581,13 @@ class SidebarNavButton(QPushButton):
         if active_progress > 0.001:
             grad = QLinearGradient(0, 0, self.width(), self.height())
             if is_dark:
-                start_color = QColor("#1e2229")
-                end_color = QColor("#121418")
-                pen_color = QColor(255, 255, 255, int(40 * active_progress))
+                start_color = QColor("#1d5e91")
+                end_color = QColor("#123657")
+                pen_color = QColor(88, 190, 255, int(110 * active_progress))
             else:
-                start_color = QColor("#0f172a")
-                end_color = QColor("#1e293b")
-                pen_color = QColor(0, 0, 0, int(40 * active_progress))
+                start_color = QColor("#cbd2dc")
+                end_color = QColor("#e2e8f0")
+                pen_color = QColor(100, 116, 139, int(100 * active_progress))
             start_color.setAlpha(int(255 * active_progress))
             end_color.setAlpha(int(255 * active_progress))
             grad.setColorAt(0, start_color)
@@ -984,16 +1595,12 @@ class SidebarNavButton(QPushButton):
             painter.setPen(QPen(pen_color, 1))
             painter.setBrush(QBrush(grad))
             painter.drawRoundedRect(rect, 13, 13)
-            indicator_height = 22 * active_progress
-            indicator_y = (self.height() - indicator_height) / 2
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(56, 189, 248, int(255 * active_progress)))
-            painter.drawRoundedRect(QRectF(1, indicator_y, 3, indicator_height), 1.5, 1.5)
         elif hover_progress > 0.001:
             border_alpha = int((100 if is_dark else 120) * hover_progress)
             hover_alpha = int((18 if is_dark else 15) * hover_progress)
-            painter.setPen(QPen(QColor(148, 163, 184, border_alpha), 1))
-            hover_bg = QColor(255, 255, 255, hover_alpha) if is_dark else QColor(0, 0, 0, hover_alpha)
+            border_color = QColor(83, 177, 255, border_alpha) if is_dark else QColor(37, 99, 235, border_alpha)
+            painter.setPen(QPen(border_color, 1))
+            hover_bg = QColor(55, 145, 220, hover_alpha) if is_dark else QColor(37, 99, 235, int(24 * hover_progress))
             painter.setBrush(QBrush(hover_bg))
             painter.drawRoundedRect(rect, 13, 13)
         else:
@@ -1187,12 +1794,95 @@ class StartupDialog(QDialog):
         self.status_label.setText(result)
 
 
-class WinTweaker(QMainWindow):
+class SearchDialog(QDialog):
+    """Global Ctrl+K search across every tweak in every profile."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.win = parent
+        self.setWindowTitle("Căutare")
+        self.setModal(True)
+        self.resize(560, 420)
+        self.setStyleSheet(parent.styleSheet())
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        self.edit = QLineEdit(self)
+        self.edit.setPlaceholderText(
+            self.win.tr("Caută un tweak... (Ctrl+K)", "Search a tweak... (Ctrl+K)")
+        )
+        self.edit.setStyleSheet("font-size: 12pt; padding: 8px 10px;")
+        layout.addWidget(self.edit)
+
+        self.results = QListWidget(self)
+        self.results.setStyleSheet("font-size: 10pt;")
+        layout.addWidget(self.results, 1)
+
+        self._index = self._build_index()
+        self.edit.textChanged.connect(self._filter)
+        self.results.itemActivated.connect(self._activate)
+        self.results.itemClicked.connect(self._activate)
+        self.edit.returnPressed.connect(self._activate_current)
+        self._populate(self._index)
+
+    def _build_index(self) -> list[tuple[str, str, str, str]]:
+        index = []
+        for profile_name, data in self.win.profile_data.items():
+            seen = set()
+            for action in data.get("actions", []):
+                aid = action.get("id")
+                if not aid or aid in seen:
+                    continue
+                seen.add(aid)
+                label = action.get("label", aid)
+                if self.win.lang == "EN":
+                    label = ACTION_LABELS_EN.get(aid, label)
+                index.append((profile_name, data.get("title", profile_name), aid, label))
+        return index
+
+    def _populate(self, items: list[tuple[str, str, str, str]]) -> None:
+        self.results.clear()
+        for _profile_name, profile_title, _aid, label in items:
+            self.results.addItem(QListWidgetItem(f"{label}  —  {profile_title}"))
+
+    def _filtered(self) -> list[tuple[str, str, str, str]]:
+        q = self.edit.text().strip().lower()
+        if not q:
+            return self._index
+        return [
+            it for it in self._index if q in it[3].lower() or q in it[1].lower()
+        ]
+
+    def _filter(self, _text: str) -> None:
+        self._populate(self._filtered())
+
+    def _activate_current(self) -> None:
+        if self.results.count() > 0:
+            self._activate(self.results.item(0))
+
+    def _activate(self, item: QListWidgetItem) -> None:
+        row = self.results.row(item)
+        filtered = self._filtered()
+        if 0 <= row < len(filtered):
+            profile_name, _title, aid, _label = filtered[row]
+            self.accept()
+            self.win.navigate_to_tweak(profile_name, aid)
+
+
+class VATRIXTweaker(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("VATRIXTweaker")
         self.setWindowIcon(QIcon(str(ROOT / "VATRIXTweaker.ico")))
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Window
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+        )
         self.resize(1180, 760)
         self.setMinimumSize(980, 640)
         self.settings = QSettings("VATRIXTweaker", "VATRIXTweaker")
@@ -1202,18 +1892,45 @@ class WinTweaker(QMainWindow):
         self.lang = str(self.settings.value("language", "RO"))
         if self.lang not in {"RO", "EN"}:
             self.lang = "RO"
-        self.dark_mode = True
+        self.dark_mode = bool(self.settings.value("dark_mode", True, type=bool))
         self.current_page = "Home"
+        self._search_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._search_shortcut.activated.connect(self.open_global_search)
         self.running = False
         self._maintenance_running = False
         self._background_task_running = False
+        self._window_opacity_animation: QPropertyAnimation | None = None
+        self._window_state_transition = False
+        self._window_was_minimized = False
+        self._native_titlebar_drag = False
+        self._closing_after_animation = False
+        self._profile_transition_animations: list[
+            tuple[QPropertyAnimation, QWidget]
+        ] = []
+        self._drift_flash_card: QFrame | None = None
+        self._drift_flash_timer = QTimer(self)
+        self._drift_flash_timer.setSingleShot(True)
+        self._drift_flash_timer.setInterval(12000)
+        self._drift_flash_timer.timeout.connect(self._hide_drift_flash_card)
+        self._latency_before = None
+        self._latency_after = None
+        self._booster_enabled = False
+        self._booster_active_games = set()
+        self._booster_original_power_scheme = None
+        self._booster_last_processes = set()
         self._pending_update_state: bool | None = None
         self._pending_service: tuple[QCheckBox, bool] | None = None
         self._home_specs_cache: tuple[dict, dict] | None = None
         self._home_detailed_cache: tuple[dict, dict] | None = None
+        self._home_page_generation = 0
         self._home_specs_pending = False
+        self._home_battery_pending = False
+        self._home_battery_refresh_timer = QTimer(self)
+        self._home_battery_refresh_timer.setInterval(10_000)
+        self._home_battery_refresh_timer.timeout.connect(self._refresh_home_battery_status)
         self._stylesheet_cache: str | None = None
-        self.background_mode = False
+        self._apps_refresh_running = False
+        self.background_mode = bool(self.settings.value("background_mode", False, type=bool))
         self.tray_available = False
         self._loading_settings = True
         self.worker_thread: QThread | None = None
@@ -1221,15 +1938,49 @@ class WinTweaker(QMainWindow):
         self.action_checks: dict[str, QCheckBox] = {}
         self.action_handlers: dict[str, str] = {}
         self.validation_states: dict[str, str] = {}
+        self._optimization_validation_generation = 0
+        self._optimization_validation_running = False
+        self._optimization_validation_timer = QTimer(self)
+        self._optimization_validation_timer.setSingleShot(True)
+        self._optimization_validation_timer.setInterval(140)
+        self._optimization_validation_timer.timeout.connect(
+            self._run_scheduled_optimization_validation
+        )
+        self.optimization_notification: QFrame | None = None
+        self.optimization_notification_title: QLabel | None = None
+        self.optimization_notification_detail: QLabel | None = None
+        self.optimization_notification_progress: QProgressBar | None = None
+        self.optimization_notification_button: QPushButton | None = None
         self.nav_buttons: dict[str, QPushButton] = {}
         self.nav_data = {
             "Home": ("Home", "Acasă", "Home"),
+            "Hardware": ("Hardware", "Monitor hardware", "Hardware monitor"),
+            "Diagnostics": ("Diagnostics", "Diagnosticare", "Diagnostics"),
             "Optimization": ("Optimization", "Optimizare", "Optimization"),
             "Winget": ("Winget", "WinGet", "WinGet"),
             "Startup": ("Startup", "Startup", "Startup"),
             "Apps": ("Apps", "Utilitare", "Tools"),
             "Services": ("Services", "Servicii", "Services"),
         }
+        self._hardware_monitor_worker: HardwareMonitorWorker | None = None
+        self._hardware_metric_cards: dict[str, HardwareMetricCard] = {}
+        self._hardware_sensor_items: dict[str, QListWidgetItem] = {}
+        self.hardware_monitor_status: QLabel | None = None
+        self.hardware_sensor_list: QListWidget | None = None
+        self._stutter_recorder: StutterDiagnostics | None = None
+        self._stutter_worker: StutterDiagnosticsWorker | None = None
+        self._diagnostic_charts: dict[str, TelemetryChart] = {}
+        self._diagnostic_values: dict[str, QLabel] = {}
+        self._diagnostic_details: dict[str, QLabel] = {}
+        self.diagnostic_monitor_status: QLabel | None = None
+        self.diagnostic_buffer_status: QLabel | None = None
+        self.diagnostic_buffer_progress: QProgressBar | None = None
+        self.diagnostic_capture_button: QPushButton | None = None
+        self.diagnostic_capture_progress: QProgressBar | None = None
+        self.diagnostic_analysis_badge: QLabel | None = None
+        self.diagnostic_analysis: QLabel | None = None
+        self.diagnostic_empty_state: QWidget | None = None
+        self.diagnostic_timeline: QListWidget | None = None
         self.winget_installing_ids: set[str] = set()
         self.winget_installed_ids: set[str] = set()
         self.winget_selected_ids: set[str] = set()
@@ -1249,14 +2000,23 @@ class WinTweaker(QMainWindow):
         self.installed_apps_widget: Optional[QListWidget] = None
         self.installed_apps_search: Optional[QLineEdit] = None
         self.installed_apps_count_lbl: Optional[QLabel] = None
+        self._installed_app_icon_provider = QFileIconProvider()
+        self._installed_app_icon_cache: dict[str, QIcon] = {}
+        self._installed_app_icon_queue: list[tuple[QListWidgetItem, str]] = []
+        self._installed_app_icon_generation = 0
         self.uninstall_btn: Optional[QPushButton] = None
         self.scan_running = False
         self._junk_size_bytes = 0
+        self._junk_file_count = 0
+        self._junk_estimate_running = False
+        self._junk_estimate_generation = 0
+        self._junk_cleanup_running = False
         self.setStyleSheet(self.stylesheet())
         self.show_welcome()
         self._allow_close = False
         self.setup_tray()
         self.setup_maintenance()
+        self.setup_auto_game_booster()
         self.setup_monitoring()
         self.setup_live_updates()
         # Permanently eliminate running on Windows startup
@@ -1265,11 +2025,24 @@ class WinTweaker(QMainWindow):
             self.settings.setValue("autostart", False)
         except Exception:
             pass
-        # Preload detailed system specs and battery wear in the background so
-        # pressing "Deschide aplicația" shows them instantly, without blocking.
+        # Load battery health independently so slow hardware queries cannot delay it.
+        self._home_detailed_cache = (
+            {},
+            {
+                "available": False,
+                "message": self.tr("Se colectează informațiile despre baterie...", "Collecting battery information..."),
+            },
+        )
+        self._home_specs_pending = True
+        self._home_battery_pending = True
         self.run_background_task(
-            get_hardware_info,
+            get_system_specs,
             self._home_specs_loaded,
+            silent=True,
+        )
+        self.run_background_task(
+            get_battery_status,
+            self._home_battery_loaded,
             silent=True,
         )
         # Preload installed winget packages in background via dedicated thread
@@ -1364,126 +2137,288 @@ class WinTweaker(QMainWindow):
         # Top header bar
         top_layout = QHBoxLayout()
         top_layout.setContentsMargins(6, 2, 6, 2)
-        top_layout.setSpacing(12)
+        top_layout.setSpacing(10)
 
         self.breadcrumb = QLabel("Acasă", objectName="pageHeaderTitle")
         self.breadcrumb.setMinimumWidth(220)
+        self._breadcrumb_opacity = QGraphicsOpacityEffect(self.breadcrumb)
+        self.breadcrumb.setGraphicsEffect(self._breadcrumb_opacity)
+        self._breadcrumb_animation = QPropertyAnimation(
+            self._breadcrumb_opacity, b"opacity", self
+        )
+        self._breadcrumb_animation.setDuration(140)
+        self._breadcrumb_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         top_layout.addWidget(self.breadcrumb)
 
         top_layout.addStretch()
 
+        self.optimization_notification_button = QPushButton(
+            "🔔 " + self.tr("Notificări", "Notifications"),
+            objectName="headerBtn",
+        )
+        self.optimization_notification_button.setCheckable(True)
+        self.optimization_notification_button.setToolTip(
+            self.tr(
+                "Apasă pentru a vedea progresul și rezultatul aplicării tweak-urilor.",
+                "Click to view tweak application progress and results.",
+            )
+        )
+        self.optimization_notification_button.toggled.connect(
+            self._set_optimization_notification_visible
+        )
+        top_layout.addWidget(self.optimization_notification_button)
+
+        notification_divider = QFrame(objectName="headerDivider")
+        notification_divider.setFixedSize(1, 24)
+        top_layout.addWidget(notification_divider)
+
+        quick_actions_layout = QHBoxLayout()
+        quick_actions_layout.setContentsMargins(0, 0, 0, 0)
+        quick_actions_layout.setSpacing(6)
+
         # Quick action: Flush RAM button in header
         quick_ram_btn = QPushButton("⚡ " + self.tr("Curăță RAM", "Flush RAM"), objectName="headerBtn")
         quick_ram_btn.clicked.connect(self.clean_ram)
-        top_layout.addWidget(quick_ram_btn)
+        quick_actions_layout.addWidget(quick_ram_btn)
 
         # Quick action: System Restore button
         restore_btn = QPushButton("◈ " + self.tr("Restore Point", "Restore Point"), objectName="headerBtn")
         restore_btn.clicked.connect(self.create_quick_restore_point)
-        top_layout.addWidget(restore_btn)
+        quick_actions_layout.addWidget(restore_btn)
+        top_layout.addLayout(quick_actions_layout)
+
+        tools_divider = QFrame(objectName="headerDivider")
+        tools_divider.setFixedSize(1, 24)
+        top_layout.addWidget(tools_divider)
+
+        self.theme_header_btn = QPushButton(self._theme_button_text(), objectName="headerBtn")
+        self.theme_header_btn.setToolTip(
+            self.tr("Comută între tema luminoasă și cea întunecată.", "Toggle between light and dark themes.")
+        )
+        self.theme_header_btn.clicked.connect(self.toggle_theme)
+        top_layout.addWidget(self.theme_header_btn)
 
         self.apply_button = QPushButton(self.tr("Aplică optimizările", "Apply optimizations"), objectName="actionPillBtn")
         self.apply_button.clicked.connect(self.run_selected)
         self.apply_button.setVisible(False)
         top_layout.addWidget(self.apply_button)
 
-        self.drift_label = QLabel(objectName="cardStatusTagWarning")
+        self.drift_label = QPushButton(objectName="cardStatusTagWarning")
+        self.drift_label.setToolTip(
+            self.tr(
+                "Apasă pentru a vedea din nou setările modificate și opțiunea de restaurare.",
+                "Click to review changed settings and restore them.",
+            )
+        )
+        self.drift_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.drift_label.clicked.connect(self._reopen_drift_flash_card)
         self.drift_label.setVisible(False)
         top_layout.addWidget(self.drift_label)
 
         content.addLayout(top_layout)
 
-        # Page host with smooth slide/fade transitions
+        # Page host with lightweight directional slide transitions
         self.page_host = AnimatedPageHost()
         content.addWidget(self.page_host, 1)
         root.addLayout(content, 1)
 
         central_vbox.addWidget(dashboard_body, 1)
         self.setCentralWidget(central)
+        self._build_optimization_notification(self)
+
+    def _build_optimization_notification(self, parent: QWidget) -> None:
+        notification = QFrame(parent, objectName="operationToast")
+        notification.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        notification.setFixedWidth(380)
+        notification_layout = QVBoxLayout(notification)
+        notification_layout.setContentsMargins(16, 14, 16, 14)
+        notification_layout.setSpacing(9)
+
+        self.optimization_notification_title = QLabel(
+            objectName="notificationTitle"
+        )
+        notification_layout.addWidget(self.optimization_notification_title)
+        self.optimization_notification_detail = QLabel(
+            objectName="notificationDetail"
+        )
+        self.optimization_notification_title.setText(
+            self.tr("Nicio notificare", "No notifications")
+        )
+        self.optimization_notification_detail.setText(
+            self.tr(
+                "Progresul și rezultatele aplicărilor vor apărea aici.",
+                "Application progress and results will appear here.",
+            )
+        )
+        self.optimization_notification_detail.setWordWrap(True)
+        notification_layout.addWidget(self.optimization_notification_detail)
+        self.optimization_notification_progress = QProgressBar(
+            objectName="modernProgressBar"
+        )
+        self.optimization_notification_progress.setRange(0, 100)
+        self.optimization_notification_progress.setTextVisible(False)
+        self.optimization_notification_progress.setFixedHeight(8)
+        self.optimization_notification_progress.hide()
+        notification_layout.addWidget(self.optimization_notification_progress)
+
+        self.optimization_notification = notification
+        notification.hide()
+
+    def _position_optimization_notification(self) -> None:
+        notification = self.optimization_notification
+        if notification is None:
+            return
+        notification.adjustSize()
+        notification.move(
+            max(12, self.width() - notification.width() - 18),
+            88,
+        )
+
+    def _set_optimization_notification_visible(self, visible: bool) -> None:
+        notification = self.optimization_notification
+        if notification is None:
+            return
+        if visible:
+            self._position_optimization_notification()
+            notification.show()
+            notification.raise_()
+        else:
+            notification.hide()
+
+    def _update_optimization_notification(
+        self,
+        title: str,
+        detail: str,
+        progress: int | None = None,
+        total: int | None = None,
+        *,
+        state: str = "progress",
+    ) -> None:
+        notification = self.optimization_notification
+        if (
+            notification is None
+            or self.optimization_notification_title is None
+            or self.optimization_notification_detail is None
+            or self.optimization_notification_progress is None
+        ):
+            return
+
+        self.optimization_notification_title.setText(title)
+        self.optimization_notification_detail.setText(detail)
+        notification.setProperty("state", state)
+        notification.style().unpolish(notification)
+        notification.style().polish(notification)
+        if progress is None or total is None or total <= 0:
+            self.optimization_notification_progress.hide()
+        else:
+            self.optimization_notification_progress.setValue(
+                max(0, min(100, round(progress * 100 / total)))
+            )
+            self.optimization_notification_progress.show()
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        if (
+            self.optimization_notification is not None
+            and not self.optimization_notification.isHidden()
+        ):
+            self._position_optimization_notification()
 
     def show_welcome(self) -> None:
-        """Render the clean Octane Optimizer-style intro screen with integrated custom titlebar."""
-        bg_css = "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #16181d, stop:0.5 #0d0f12, stop:1 #07080a);"
+        """Show only the animated logo before the dashboard appears."""
+        self._stop_intro_timers()
+        self._stop_intro_animations()
+        bg_css = (
+            "background-color: #0a0a0a;"
+            if self.dark_mode
+            else "background-color: #eef2f8;"
+        )
 
         central = QWidget()
         central.setStyleSheet(bg_css)
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(0, 0, 0, 24)
+        outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Integrated custom titlebar at the very top
-        self.custom_title_bar = CustomTitleBar(self)
-        outer.addWidget(self.custom_title_bar)
-
-        # Top Control Row: Language buttons
-        top_row = QHBoxLayout()
-        top_row.setContentsMargins(28, 14, 28, 0)
-        top_row.addStretch()
-
-        ro = QPushButton("RO")
-        ro.setObjectName("welcomePillSelected" if self.lang == "RO" else "welcomePill")
-        self.style_welcome_pill(ro, selected=self.lang == "RO")
-        ro.clicked.connect(lambda: self.set_language("RO"))
-
-        uk = QPushButton("EN")
-        uk.setObjectName("welcomePillSelected" if self.lang == "EN" else "welcomePill")
-        self.style_welcome_pill(uk, selected=self.lang == "EN")
-        uk.clicked.connect(lambda: self.set_language("EN"))
-
-        top_row.addWidget(ro)
-        top_row.addWidget(uk)
-        outer.addLayout(top_row)
-
-        outer.addStretch(1)
-
-        # Center Intro Content
-        center_box = QVBoxLayout()
-        center_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        center_box.setSpacing(14)
-
         self.intro_logo = IntroLogoWidget(is_dark=self.dark_mode, parent=central)
-        center_box.addWidget(self.intro_logo, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        title_color = "#ffffff" if self.dark_mode else "#000000"
-        title = QLabel("VATRIXTweaker")
-        title.setStyleSheet(f"color: {title_color}; font-size: 28pt; font-weight: 800; letter-spacing: 2px; border: none; background: transparent;")
-        center_box.addWidget(title, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        slogan_color = "#94a3b8" if self.dark_mode else "#000000"
-        sub = QLabel("SMART CLEAN  •  DEEP TUNE")
-        sub.setStyleSheet(f"color: {slogan_color}; font-size: 9.5pt; font-weight: 800; letter-spacing: 3px; border: none; background: transparent;")
-        center_box.addWidget(sub, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        outer.addLayout(center_box)
-        outer.addStretch(1)
+        outer.addWidget(self.intro_logo)
 
         self.setCentralWidget(central)
 
-        # Smooth auto-transition timer (~2.2 seconds) into main dashboard
-        if hasattr(self, "_intro_advance_timer") and self._intro_advance_timer:
-            self._intro_advance_timer.stop()
-            self._intro_advance_timer.deleteLater()
-            self._intro_advance_timer = None
+        self._intro_animations = []
+        self._intro_logo_opacity = QGraphicsOpacityEffect(self.intro_logo)
+        self._intro_logo_opacity.setOpacity(1.0)
+        self.intro_logo.setGraphicsEffect(self._intro_logo_opacity)
+
+        self._intro_start_timer = QTimer(self)
+        self._intro_start_timer.setSingleShot(True)
+        self._intro_start_timer.timeout.connect(self._start_intro_sequence)
+        self._intro_start_timer.start(0)
+
+    def _start_intro_sequence(self) -> None:
+        if not self.isVisible():
+            self._intro_start_timer.start(50)
+            return
+
+        self._intro_start_timer.stop()
+        self._intro_start_timer.deleteLater()
+        self._intro_start_timer = None
+
+        self.intro_logo.set_intro_rotation(-300.0)
+        spin = QPropertyAnimation(self.intro_logo, b"introRotation", self)
+        spin.setDuration(600)
+        spin.setStartValue(-300.0)
+        spin.setEndValue(0.0)
+        spin.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._intro_animations.append(spin)
+        spin.start()
+
+        logo_animation = QPropertyAnimation(self.intro_logo, b"introScale", self)
+        logo_animation.setDuration(600)
+        logo_animation.setStartValue(0.75)
+        logo_animation.setEndValue(1.15)
+        logo_animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._intro_animations.append(logo_animation)
+        logo_animation.start()
+
+        logo_fade = QPropertyAnimation(self._intro_logo_opacity, b"opacity", self)
+        logo_fade.setDuration(600)
+        logo_fade.setStartValue(1.0)
+        logo_fade.setEndValue(0.0)
+        logo_fade.setEasingCurve(QEasingCurve.Type.InCubic)
+        self._intro_animations.append(logo_fade)
+        logo_fade.start()
+
         self._intro_advance_timer = QTimer(self)
         self._intro_advance_timer.setSingleShot(True)
         self._intro_advance_timer.timeout.connect(self._finish_intro)
-        self._intro_advance_timer.start(2200)
+        self._intro_advance_timer.start(630)
 
     def _finish_intro(self) -> None:
-        if hasattr(self, "_intro_advance_timer") and self._intro_advance_timer:
-            self._intro_advance_timer.stop()
-            self._intro_advance_timer.deleteLater()
-            self._intro_advance_timer = None
+        self._stop_intro_timers()
+        self._stop_intro_animations()
         self.show_app()
 
+    def _stop_intro_timers(self) -> None:
+        for timer_name in ("_intro_start_timer", "_intro_advance_timer"):
+            timer = getattr(self, timer_name, None)
+            if timer is not None:
+                timer.stop()
+                timer.deleteLater()
+                setattr(self, timer_name, None)
+
+    def _stop_intro_animations(self) -> None:
+        for animation in getattr(self, "_intro_animations", []):
+            animation.stop()
+            animation.deleteLater()
+        self._intro_animations = []
+
     def show_app(self) -> None:
-        if hasattr(self, "_intro_advance_timer") and self._intro_advance_timer:
-            self._intro_advance_timer.stop()
-            self._intro_advance_timer.deleteLater()
-            self._intro_advance_timer = None
+        self._stop_intro_timers()
+        self._stop_intro_animations()
         self._stylesheet_cache = self.stylesheet()
         self.setStyleSheet(self._stylesheet_cache)
-        QApplication.instance().setStyleSheet(self._stylesheet_cache)
+        QApplication.instance().setStyleSheet(self._stylesheet_cache + self._polish_qss())
         old_central = self.centralWidget()
         if old_central is not None:
             old_central.hide()
@@ -1494,18 +2429,32 @@ class WinTweaker(QMainWindow):
                 old_central.deleteLater()
         self.build_ui()
         self.show_page("Home", animate=False)
+        self._animate_window_opacity(0.0, 1.0, 210)
 
     def tr(self, ro: str, en: str) -> str:
         return en if self.lang == "EN" else ro
 
-    @staticmethod
-    def style_primary(button: QPushButton, radius: int = 10, font_size: str = "9.5pt") -> None:
+    def style_primary(self, button: QPushButton, radius: int = 10, font_size: str = "9.5pt") -> None:
+        if self.dark_mode:
+            background = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #15324e, stop:1 #0d2137)"
+            hover_background = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1d4f78, stop:1 #15385b)"
+            pressed_background = "#0b1b2c"
+            foreground = "#ffffff"
+            border = "rgba(76,168,255,0.24)"
+            hover_border = "rgba(125,211,252,0.48)"
+        else:
+            background = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #cbd2dc, stop:1 #e2e8f0)"
+            hover_background = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #b8c2d0, stop:1 #d1d5db)"
+            pressed_background = "#aeb8c5"
+            foreground = "#1e293b"
+            border = "#94a3b8"
+            hover_border = "#64748b"
         button.setStyleSheet(
-            f"QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0f1217, stop:1 #1c2027); "
-            f"color: #ffffff; border: 1px solid rgba(255,255,255,0.18); border-radius: {radius}px; "
+            f"QPushButton {{ background: {background}; "
+            f"color: {foreground}; border: 1px solid {border}; border-radius: {radius}px; "
             f"font-size: {font_size}; font-weight: 700; padding: 8px 14px; text-align: center; }} "
-            f"QPushButton:hover {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1e2430, stop:1 #2d3546); border-color: rgba(255,255,255,0.35); }} "
-            f"QPushButton:pressed {{ background: #090a0d; }}"
+            f"QPushButton:hover {{ background: {hover_background}; border-color: {hover_border}; }} "
+            f"QPushButton:pressed {{ background: {pressed_background}; }}"
         )
 
     def set_language(self, language: str) -> None:
@@ -1525,7 +2474,6 @@ class WinTweaker(QMainWindow):
         self.settings.setValue("profile", self.profile)
         selected = [name for name, check in self.action_checks.items() if check.isChecked()]
         self.settings.setValue(f"selected/{self.profile}", ",".join(selected))
-        self.settings.sync()
 
     def nav_icon(self, page: str) -> QIcon:
         if page == "Settings":
@@ -1543,16 +2491,23 @@ class WinTweaker(QMainWindow):
 
     def style_welcome_pill(self, button: QPushButton, selected: bool) -> None:
         if selected:
+            bg = (
+                "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2b87db, stop:1 #1b63a8)"
+                if self.dark_mode
+                else "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #cbd2dc, stop:1 #e2e8f0)"
+            )
+            fg = "#ffffff" if self.dark_mode else "#1e293b"
+            border = "rgba(125,211,252,0.48)" if self.dark_mode else "#94a3b8"
             button.setStyleSheet(
-                "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0f1217, stop:1 #1c2027); "
-                "color: #ffffff; border: 1px solid rgba(255,255,255,0.30); border-radius: 12px; padding: 5px 12px; font-weight: 700; font-size: 8.5pt; }"
+                f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {border}; "
+                "border-radius: 12px; padding: 5px 12px; font-weight: 700; font-size: 8.5pt; }"
             )
         else:
             bg = "rgba(255, 255, 255, 0.06)" if self.dark_mode else "#cbd2dc"
             fg = "#e2e8f0" if self.dark_mode else "#0f172a"
             border = "rgba(255, 255, 255, 0.10)" if self.dark_mode else "#94a3b8"
-            hover_bg = "rgba(255, 255, 255, 0.12)" if self.dark_mode else "#0f172a"
-            hover_fg = "#ffffff"
+            hover_bg = "rgba(255, 255, 255, 0.12)" if self.dark_mode else "#b8c2d0"
+            hover_fg = "#ffffff" if self.dark_mode else "#0f172a"
             button.setStyleSheet(
                 f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {border}; border-radius: 12px; padding: 5px 12px; font-weight: 600; font-size: 8.5pt; }} "
                 f"QPushButton:hover {{ background: {hover_bg}; color: {hover_fg}; }}"
@@ -1560,27 +2515,40 @@ class WinTweaker(QMainWindow):
 
     def style_welcome_profile(self, button: QPushButton, active: bool = False) -> None:
         if active:
+            bg = (
+                "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2b87db, stop:1 #1b63a8)"
+                if self.dark_mode
+                else "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #cbd2dc, stop:1 #e2e8f0)"
+            )
+            fg = "#ffffff" if self.dark_mode else "#1e293b"
+            border = "rgba(125,211,252,0.48)" if self.dark_mode else "#94a3b8"
             button.setStyleSheet(
-                "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0f1217, stop:1 #1c2027); "
-                "color: #ffffff; border: 1px solid rgba(255,255,255,0.35); border-radius: 10px; padding: 10px 14px; "
+                f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {border}; "
+                "border-radius: 10px; padding: 10px 14px; "
                 "font-size: 8.5pt; font-weight: 800; }"
             )
         else:
             bg = "rgba(255, 255, 255, 0.05)" if self.dark_mode else "#cbd2dc"
             fg = "#e2e8f0" if self.dark_mode else "#0f172a"
             border = "rgba(255, 255, 255, 0.08)" if self.dark_mode else "#94a3b8"
-            hover_bg = "rgba(255, 255, 255, 0.10)" if self.dark_mode else "#0f172a"
-            hover_fg = "#ffffff"
+            hover_bg = "rgba(255, 255, 255, 0.10)" if self.dark_mode else "#b8c2d0"
+            hover_fg = "#ffffff" if self.dark_mode else "#0f172a"
             button.setStyleSheet(
                 f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {border}; border-radius: 10px; padding: 10px 14px; "
                 "font-size: 8.5pt; font-weight: 700; } "
                 f"QPushButton:hover {{ background: {hover_bg}; border-color: #94a3b8; color: {hover_fg}; }}"
             )
 
+    def _theme_button_text(self) -> str:
+        if self.dark_mode:
+            return self.tr("🌙 Întunecată", "🌙 Dark")
+        return self.tr("☀️ Luminoasă", "☀️ Light")
+
     def toggle_theme(self) -> None:
+        self.stop_hardware_monitor()
         try:
             old_pixmap = self.grab()
-            overlay = ThemeTransitionOverlay(self, old_pixmap, duration=260)
+            overlay = ThemeTransitionOverlay(self, old_pixmap, duration=110)
         except Exception:
             overlay = None
 
@@ -1588,9 +2556,9 @@ class WinTweaker(QMainWindow):
         self.settings.setValue("dark_mode", self.dark_mode)
         self._stylesheet_cache = self.stylesheet()
         self.setStyleSheet(self._stylesheet_cache)
-        QApplication.instance().setStyleSheet(self._stylesheet_cache)
+        QApplication.instance().setStyleSheet(self._stylesheet_cache + self._polish_qss())
 
-        theme_text = "🌙 Dark" if self.dark_mode else "☀️ Light"
+        theme_text = self._theme_button_text()
         if hasattr(self, "theme_header_btn") and self.theme_header_btn:
             try:
                 self.theme_header_btn.setText(theme_text)
@@ -1634,19 +2602,20 @@ class WinTweaker(QMainWindow):
 
     def update_sidebar_logo(self) -> None:
         if hasattr(self, "sidebar_logo") and self.sidebar_logo:
-            logo_name = "VATRIXTweaker-logo-white.png" if self.dark_mode else "VATRIXTweaker-logo-black.png"
+            logo_name = "VT-logo.png"
             pixmap = QPixmap(str(ROOT / logo_name))
             if not pixmap.isNull():
                 self.sidebar_logo.setPixmap(pixmap.scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
     def update_welcome_logo(self) -> None:
         if hasattr(self, "welcome_logo") and self.welcome_logo:
-            logo_name = "VATRIXTweaker-logo-white.png" if self.dark_mode else "VATRIXTweaker-logo-black.png"
+            logo_name = "VT-logo.png"
             pixmap = QPixmap(str(ROOT / logo_name))
             if not pixmap.isNull():
                 self.welcome_logo.setPixmap(pixmap.scaled(124, 124, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
     def toggle_language(self) -> None:
+        self.stop_hardware_monitor()
         self.lang = "EN" if self.lang == "RO" else "RO"
         self.settings.setValue("language", self.lang)
         if hasattr(self, "lang_sidebar_btn"):
@@ -1657,6 +2626,10 @@ class WinTweaker(QMainWindow):
             button.update()
         if hasattr(self, "apply_button"):
             self.apply_button.setText(self.tr("Aplică optimizările", "Apply optimizations"))
+        if self.optimization_notification_button is not None:
+            self.optimization_notification_button.setText(
+                "🔔 " + self.tr("Notificări", "Notifications")
+            )
         if hasattr(self, "page_host") and self.page_host:
             for p in self._page_cache.values():
                 try:
@@ -1680,6 +2653,133 @@ class WinTweaker(QMainWindow):
                 8000,
             ),
         )
+
+    def setup_auto_game_booster(self) -> None:
+        self._booster_game_processes = list(DEFAULT_GAME_PROCESSES)
+
+        self._booster_enabled = False
+        self._booster_active_games = set()
+        self._booster_original_power_scheme = None
+        self._booster_operation_running = False
+
+        self.booster_watch_timer = QTimer(self)
+        self.booster_watch_timer.setInterval(3000)
+        self.booster_watch_timer.timeout.connect(self.check_auto_game_booster)
+
+        if self._booster_enabled and self.background_mode:
+            self.booster_watch_timer.start()
+        self._update_booster_card()
+
+    def toggle_auto_game_booster(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if not enabled:
+            self._booster_enabled = False
+            self.settings.setValue("booster/enabled", False)
+            self.settings.sync()
+            self.booster_watch_timer.stop()
+            if self._booster_original_power_scheme:
+                restore_power_scheme(self._booster_original_power_scheme)
+                self._booster_original_power_scheme = None
+            self._booster_active_games.clear()
+            self.toggle_background_mode(False)
+            self.statusBar().showMessage(
+                self.tr("Auto-Game Booster a fost oprit.", "Auto-Game Booster stopped."),
+                5000,
+            )
+            self._update_booster_card()
+            return
+
+        if not self.background_mode:
+            self.toggle_background_mode(True)
+        if not self.background_mode:
+            self.booster_switch.blockSignals(True)
+            self.booster_switch.setChecked(False)
+            self.booster_switch.blockSignals(False)
+            return
+
+        self._booster_enabled = True
+        self.settings.setValue("booster/enabled", True)
+        self.settings.sync()
+        self.booster_watch_timer.start()
+        self.statusBar().showMessage(
+            self.tr("Auto-Game Booster detectează automat jocurile în tray.", "Auto-Game Booster automatically detects games in the tray."),
+            5000,
+        )
+        self._update_booster_card()
+
+    def check_auto_game_booster(self) -> None:
+        if not self._booster_enabled or not self.background_mode:
+            return
+        if self._booster_operation_running:
+            return
+
+        running = set(get_running_game_processes(self._booster_game_processes))
+        new_games = running - self._booster_active_games
+        stopped_games = self._booster_active_games - running
+
+        if new_games:
+            self._booster_operation_running = True
+            if self._booster_original_power_scheme is None:
+                self._booster_original_power_scheme = get_active_power_scheme()
+
+            def boosted():
+                result = activate_game_power_boost()
+                return result
+
+            def on_boosted(result):
+                self._booster_operation_running = False
+                self._booster_active_games.update(new_games)
+                game_names = ", ".join(sorted(self._booster_active_games))
+                self._update_booster_card(game_names)
+                if hasattr(self, "tray_icon") and self.tray_icon.isVisible():
+                    self.tray_icon.showMessage(
+                        "VATRIXTweaker — Auto-Game Booster",
+                        self.tr(f"{game_names} detectat. High Performance + RAM flush.", f"{game_names} detected. High Performance + RAM flush."),
+                        QSystemTrayIcon.MessageIcon.Information,
+                        4000,
+                    )
+
+            self.run_background_task(boosted, on_boosted, silent=True)
+            return
+
+        if stopped_games and not running:
+            self._booster_operation_running = True
+
+            def restored():
+                if self._booster_original_power_scheme:
+                    return restore_power_scheme(self._booster_original_power_scheme)
+                return ""
+
+            def on_restored(result):
+                self._booster_operation_running = False
+                self._booster_active_games.clear()
+                self._booster_original_power_scheme = None
+                self._update_booster_card()
+                if hasattr(self, "tray_icon") and self.tray_icon.isVisible():
+                    self.tray_icon.showMessage(
+                        "VATRIXTweaker — Auto-Game Booster",
+                        self.tr("Jocul s-a închis. Planul inițial a fost restaurat.", "Game closed. Original power plan restored."),
+                        QSystemTrayIcon.MessageIcon.Information,
+                        4000,
+                    )
+
+            self.run_background_task(restored, on_restored, silent=True)
+
+    def _update_booster_card(self, active_games: str = "") -> None:
+        if not hasattr(self, "booster_status_label"):
+            return
+        if active_games:
+            self.booster_status_label.setText(
+                self.tr(f"●  JOC ACTIV  ·  {active_games}", f"●  GAME ACTIVE  ·  {active_games}")
+            )
+        elif self._booster_enabled and self.background_mode:
+            self.booster_status_label.setText(
+                self.tr("●  Monitorizare activă în tray", "●  Monitoring active in tray")
+            )
+        else:
+            self.booster_status_label.setText(
+                self.tr("○  Oprit · Activează pentru detectare", "○  Off · Enable to detect games")
+            )
 
     def toggle_background_mode(self, enabled: bool) -> None:
         self.background_mode = bool(enabled)
@@ -1705,6 +2805,32 @@ class WinTweaker(QMainWindow):
                 self.background_switch.setChecked(False)
                 self.background_switch.blockSignals(False)
             return
+        if not enabled and getattr(self, "_booster_enabled", False):
+            self._booster_enabled = False
+            self.settings.setValue("booster/enabled", False)
+            self.settings.sync()
+            if hasattr(self, "booster_switch"):
+                self.booster_switch.blockSignals(True)
+                self.booster_switch.setChecked(False)
+                self.booster_switch.blockSignals(False)
+            if hasattr(self, "booster_watch_timer"):
+                self.booster_watch_timer.stop()
+            if getattr(self, "_booster_original_power_scheme", None):
+                restore_power_scheme(self._booster_original_power_scheme)
+                self._booster_original_power_scheme = None
+            self._booster_active_games.clear()
+            self._update_booster_card()
+        elif enabled and getattr(self, "_booster_enabled", False) and hasattr(self, "booster_watch_timer"):
+            self.booster_watch_timer.start()
+            if hasattr(self, "booster_switch"):
+                self.booster_switch.blockSignals(True)
+                self.booster_switch.setChecked(True)
+                self.booster_switch.blockSignals(False)
+        if self.tray_available and hasattr(self, "tray_icon"):
+            if self.background_mode:
+                self.tray_icon.show()
+            else:
+                self.tray_icon.hide()
         self.statusBar().showMessage(
             self.tr(
                 "Rularea în fundal este activată." if enabled else "Rularea în fundal este dezactivată.",
@@ -1714,11 +2840,7 @@ class WinTweaker(QMainWindow):
         )
 
     def show_page(self, page: str, animate: bool = True) -> None:
-        page_order = {"Home": 0, "Optimization": 1, "Winget": 2, "Startup": 3, "Apps": 4, "Services": 5}
-        old_idx = page_order.get(self.current_page, 0)
-        new_idx = page_order.get(page, 0)
-        direction = 1 if new_idx >= old_idx else -1
-
+        previous_page = self.current_page
         self.current_page = page
         for name, button in self.nav_buttons.items():
             is_active = (name == page)
@@ -1727,13 +2849,29 @@ class WinTweaker(QMainWindow):
             button.style().polish(button)
             button.update()
         titles = {name: self.tr(ro, en) for name, (_icon, ro, en) in self.nav_data.items()}
-        self.breadcrumb.setText(titles.get(page, page))
+        if page == "Home":
+            self.breadcrumb.setText(self._greeting_text())
+            greeting_color = "#ffffff" if self.dark_mode else "#000000"
+            self.breadcrumb.setStyleSheet(
+                f"font-size: 22pt; font-weight: 700; color: {greeting_color};"
+            )
+        else:
+            self.breadcrumb.setText(titles.get(page, page))
+            self.breadcrumb.setStyleSheet("")
         self.breadcrumb.updateGeometry()
+        if animate and page != previous_page:
+            self._breadcrumb_animation.stop()
+            self._breadcrumb_opacity.setOpacity(0.35)
+            self._breadcrumb_animation.setStartValue(0.35)
+            self._breadcrumb_animation.setEndValue(1.0)
+            self._breadcrumb_animation.start()
 
         target_page = self._page_cache.get(page)
         if target_page is None:
             builders = {
                 "Home": self.page_home,
+                "Hardware": self.page_hardware,
+                "Diagnostics": self.page_diagnostics,
                 "Optimization": self.page_optimization,
                 "Winget": self.page_winget,
                 "Startup": self.page_startup,
@@ -1750,10 +2888,98 @@ class WinTweaker(QMainWindow):
         if page == "Services" and hasattr(self, "refresh_services_page"):
             self.refresh_services_page()
 
-        self.page_host.show_page(target_page, direction=direction, animate=animate)
+        page_order = list(self.nav_data)
+        previous_index = page_order.index(previous_page) if previous_page in self.nav_data else 0
+        target_index = page_order.index(page) if page in self.nav_data else previous_index
+        direction = 1 if target_index >= previous_index else -1
+        self.page_host.show_page(
+            target_page,
+            animate=animate and page != previous_page,
+            direction=direction,
+        )
+        temp_load_timer = getattr(self, "_temp_load_timer", None)
+        if temp_load_timer is not None:
+            if page == "Home":
+                temp_load_timer.start()
+            else:
+                temp_load_timer.stop()
+        if page == "Hardware":
+            self.start_hardware_monitor()
+        else:
+            self.stop_hardware_monitor()
+        if page == "Diagnostics":
+            self.start_stutter_diagnostics()
+
+    def _default_account_name(self) -> str:
+        try:
+            import getpass
+
+            return getpass.getuser() or os.environ.get("USERNAME") or "PC"
+        except Exception:
+            return os.environ.get("USERNAME") or "PC"
+
+    def _greeting_text(self) -> str:
+        hour = QDateTime.currentDateTime().time().hour()
+        if hour < 10:
+            ro, en = "Bună dimineața", "Good morning"
+        elif hour < 17:
+            ro, en = "Bună ziua", "Good afternoon"
+        else:
+            ro, en = "Bună seara", "Good evening"
+        name = getattr(self, "user_name", "") or self._default_account_name()
+        return self.tr(f"{ro}, {name}", f"{en}, {name}")
+
+    def open_global_search(self) -> None:
+        SearchDialog(self).exec()
+
+    def navigate_to_tweak(self, profile_name: str, action_id: str) -> None:
+        if profile_name not in self.profile_data:
+            return
+        self.show_page("Optimization")
+        self.select_profile(profile_name)
+        row = getattr(self, "_action_rows", {}).get(action_id)
+        if row is None:
+            return
+
+        def reveal() -> None:
+            area = getattr(self, "action_area", None)
+            if area is not None:
+                area.ensureWidgetVisible(row, 0, 120)
+            row.setStyleSheet(
+                row.styleSheet() + "QWidget#actionRow { border: 2px solid #1d9e94; }"
+            )
+
+        QTimer.singleShot(60, reveal)
 
     def card(self) -> QFrame:
-        return QFrame(objectName="glassCard")
+        frame = QFrame(objectName="glassCard")
+        frame.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        return frame
+
+    def _polish_qss(self) -> str:
+        hover_border = (
+            "rgba(37, 99, 235, 0.55)"
+            if not self.dark_mode
+            else "rgba(96, 165, 250, 0.55)"
+        )
+        return (
+            "QFrame#glassCard { border: 2px solid rgba(148,163,184,0.32); }"
+            "QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }"
+            "QScrollBar::handle:vertical { background: rgba(148,163,184,0.35);"
+            " border-radius: 5px; min-height: 30px; }"
+            "QScrollBar::handle:vertical:hover { background: rgba(148,163,184,0.6); }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+            "QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }"
+            "QScrollBar::handle:horizontal { background: rgba(148,163,184,0.35);"
+            " border-radius: 5px; min-width: 30px; }"
+            "QScrollBar::handle:horizontal:hover { background: rgba(148,163,184,0.6); }"
+            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }"
+            "QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }"
+            f"QFrame#glassCard:hover {{ border: 1px solid {hover_border}; }}"
+            "QWidget#actionRow:hover { border: 1px solid rgba(37,99,235,0.45); }"
+        )
 
     def page_shell(self, title: str, subtitle: str) -> tuple[QWidget, QVBoxLayout]:
         page = QWidget()
@@ -1765,6 +2991,853 @@ class WinTweaker(QMainWindow):
         layout.addWidget(description)
         return page, layout
 
+    def page_hardware(self) -> QWidget:
+        page, layout = self.page_shell(
+            self.tr("Monitor hardware", "Hardware monitor"),
+            self.tr(
+                "Urmărește în timp real procesorul, placa video, memoria și stocarea.",
+                "Track your processor, graphics card, memory, and storage in real time.",
+            ),
+        )
+
+        toolbar = QHBoxLayout()
+        self.hardware_monitor_status = QLabel(
+            self.tr("● Monitor oprit", "● Monitor stopped"),
+            objectName="cardStatusTag",
+        )
+        toolbar.addWidget(self.hardware_monitor_status, 1)
+        refresh_button = QPushButton(
+            self.tr("⟳ Repornește monitorizarea", "⟳ Restart monitoring"),
+            objectName="headerBtn",
+        )
+        refresh_button.clicked.connect(self.refresh_hardware_monitor)
+        toolbar.addWidget(refresh_button)
+        layout.addLayout(toolbar)
+
+        self.hardware_monitor_message = QLabel(
+            self.tr(
+                "Datele sunt citite local. Disponibilitatea temperaturilor și a "
+                "ventilatoarelor depinde de senzori și de placa de bază.",
+                "Data is read locally. Temperature and fan readings depend on available hardware sensors.",
+            ),
+            objectName="muted",
+        )
+        self.hardware_monitor_message.setWordWrap(True)
+        layout.addWidget(self.hardware_monitor_message)
+
+        cards_grid = QGridLayout()
+        cards_grid.setContentsMargins(0, 0, 0, 0)
+        cards_grid.setSpacing(10)
+        cards = {
+            "cpu": HardwareMetricCard(
+                self.tr("PROCESOR", "PROCESSOR"),
+                "#22c55e",
+            ),
+            "gpu": HardwareMetricCard(
+                self.tr("PLACĂ VIDEO", "GRAPHICS"),
+                "#f97316",
+            ),
+            "memory": HardwareMetricCard(
+                self.tr("MEMORIE RAM", "SYSTEM MEMORY"),
+                "#eab308",
+            ),
+            "storage": HardwareMetricCard(
+                self.tr("STOCARE", "STORAGE"),
+                "#a78bfa",
+                maximum=None,
+            ),
+        }
+        self._hardware_metric_cards = cards
+        cards_grid.addWidget(cards["cpu"], 0, 0)
+        cards_grid.addWidget(cards["gpu"], 0, 1)
+        cards_grid.addWidget(cards["memory"], 1, 0)
+        cards_grid.addWidget(cards["storage"], 1, 1)
+        layout.addLayout(cards_grid)
+
+        sensor_heading = QLabel(
+            self.tr("SENZORI DETECTAȚI", "DETECTED SENSORS"),
+            objectName="cardTitle",
+        )
+        layout.addWidget(sensor_heading)
+        self.hardware_sensor_list = QListWidget()
+        self.hardware_sensor_list.setMinimumHeight(110)
+        self._hardware_sensor_items = {}
+        layout.addWidget(self.hardware_sensor_list, 1)
+        return page
+
+    def page_diagnostics(self) -> QWidget:
+        page, layout = self.page_shell(
+            self.tr("Stutter Detective", "Stutter Detective"),
+            self.tr(
+                "Păstrează în memorie activitatea recentă a procesorului, memoriei, "
+                "discului și proceselor, pentru a căuta indicii după o sacadare.",
+                "Keeps recent CPU, memory, disk, and process activity in memory to "
+                "look for clues after a stutter.",
+            ),
+        )
+
+        capture_card = QFrame(objectName="heroCard")
+        capture_layout = QVBoxLayout(capture_card)
+        capture_layout.setContentsMargins(16, 13, 16, 13)
+        capture_layout.setSpacing(9)
+
+        toolbar = QHBoxLayout()
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.setSpacing(10)
+        self.diagnostic_monitor_status = QLabel(
+            self.tr("● Se pregătește monitorizarea...", "● Preparing monitor..."),
+            objectName="cardStatusTag",
+        )
+        toolbar.addWidget(self.diagnostic_monitor_status)
+        toolbar.addStretch(1)
+        self.diagnostic_buffer_status = QLabel(
+            self.tr("Buffer local  0 / 60 s", "Local buffer  0 / 60 s"),
+            objectName="cardBigStatSub",
+        )
+        self.diagnostic_capture_button = QPushButton(
+            "◉  " + self.tr("Prinde lagul", "Capture stutter"),
+            objectName="actionPillBtn",
+        )
+        self.diagnostic_capture_button.setEnabled(False)
+        self.diagnostic_capture_button.clicked.connect(
+            self.capture_diagnostic_window
+        )
+        toolbar.addWidget(self.diagnostic_capture_button)
+        capture_layout.addLayout(toolbar)
+
+        buffer_row = QHBoxLayout()
+        buffer_row.setContentsMargins(0, 0, 0, 0)
+        buffer_row.setSpacing(10)
+        self.diagnostic_buffer_progress = QProgressBar(
+            objectName="modernProgressBar"
+        )
+        self.diagnostic_buffer_progress.setRange(0, 60)
+        self.diagnostic_buffer_progress.setValue(0)
+        self.diagnostic_buffer_progress.setTextVisible(False)
+        self.diagnostic_buffer_progress.setFixedHeight(8)
+        buffer_row.addWidget(self.diagnostic_buffer_progress, 1)
+        buffer_row.addWidget(self.diagnostic_buffer_status)
+        capture_layout.addLayout(buffer_row)
+
+        self.diagnostic_capture_progress = QProgressBar()
+        self.diagnostic_capture_progress.setRange(0, 10)
+        self.diagnostic_capture_progress.setValue(0)
+        self.diagnostic_capture_progress.setTextVisible(True)
+        self.diagnostic_capture_progress.setObjectName("modernProgressBar")
+        self.diagnostic_capture_progress.setFormat(
+            self.tr("Capturare: %p%", "Capturing: %p%")
+        )
+        self.diagnostic_capture_progress.setVisible(False)
+        capture_layout.addWidget(self.diagnostic_capture_progress)
+
+        explanation = QLabel(
+            self.tr(
+                "Date locale, păstrate temporar în memorie. Valorile sunt indicii, "
+                "nu o dovadă a cauzei sacadării.",
+                "Local data, temporarily kept in memory. Readings are clues, "
+                "not proof of the stutter cause.",
+            ),
+            objectName="cardBigStatSub",
+        )
+        explanation.setWordWrap(True)
+        capture_layout.addWidget(explanation)
+        layout.addWidget(capture_card)
+
+        charts_layout = QGridLayout()
+        charts_layout.setContentsMargins(0, 0, 0, 0)
+        charts_layout.setSpacing(10)
+        self._diagnostic_charts = {}
+        self._diagnostic_values = {}
+        self._diagnostic_details = {}
+        metric_specs = (
+            (
+                "cpu",
+                self.tr("PROCESOR", "PROCESSOR"),
+                self.tr("Încărcare totală și nucleu maxim", "Total and busiest-core load"),
+                "#22c55e",
+                100.0,
+            ),
+            (
+                "memory",
+                self.tr("MEMORIE", "MEMORY"),
+                self.tr("Memorie RAM utilizată", "RAM in use"),
+                "#eab308",
+                100.0,
+            ),
+            (
+                "disk",
+                self.tr("DISC I/O", "DISK I/O"),
+                self.tr("Citire și scriere pe secundă", "Read and write per second"),
+                "#a78bfa",
+                None,
+            ),
+        )
+        for column, (key, title, detail, color, maximum) in enumerate(metric_specs):
+            card = QFrame(objectName="glassCard")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(14, 11, 14, 10)
+            card_layout.setSpacing(2)
+            heading = QLabel(title, objectName="cardCategory")
+            value = QLabel("—", objectName="cardBigStat")
+            subheading = QLabel(detail, objectName="cardBigStatSub")
+            chart = TelemetryChart(color, maximum=maximum)
+            chart.setMinimumHeight(54)
+            chart.setMaximumHeight(66)
+            card_layout.addWidget(heading)
+            card_layout.addWidget(value)
+            card_layout.addWidget(subheading)
+            card_layout.addWidget(chart)
+            charts_layout.addWidget(card, 0, column)
+            self._diagnostic_charts[key] = chart
+            self._diagnostic_values[key] = value
+            self._diagnostic_details[key] = subheading
+        layout.addLayout(charts_layout)
+
+        analysis_card = QFrame(objectName="glassCard")
+        analysis_layout = QVBoxLayout(analysis_card)
+        analysis_layout.setContentsMargins(16, 12, 16, 12)
+        analysis_layout.setSpacing(6)
+        analysis_header = QHBoxLayout()
+        analysis_header.setContentsMargins(0, 0, 0, 0)
+        analysis_heading = QLabel(
+            self.tr("REZULTATUL ANALIZEI", "ANALYSIS RESULT"),
+            objectName="cardCategory",
+        )
+        analysis_header.addWidget(analysis_heading)
+        self.diagnostic_analysis_badge = QLabel(
+            self.tr("ÎN AȘTEPTARE", "WAITING"),
+            objectName="cardStatusTagWarning",
+        )
+        analysis_header.addStretch(1)
+        analysis_header.addWidget(self.diagnostic_analysis_badge)
+        analysis_layout.addLayout(analysis_header)
+        self.diagnostic_analysis = QLabel(
+            self.tr(
+                "Nu există încă o captură. După o sacadare, apasă „Prinde lagul”.",
+                "No capture yet. After a stutter, press “Capture stutter”.",
+            ),
+            objectName="cardBigStatSub",
+        )
+        self.diagnostic_analysis.setWordWrap(True)
+        self.diagnostic_analysis_scroll = SmoothScrollArea()
+        self.diagnostic_analysis_scroll.setWidgetResizable(True)
+        self.diagnostic_analysis_scroll.setMinimumHeight(96)
+        self.diagnostic_analysis_scroll.setMaximumHeight(190)
+        self.diagnostic_analysis_scroll.setWidget(self.diagnostic_analysis)
+        analysis_layout.addWidget(self.diagnostic_analysis_scroll)
+        layout.addWidget(analysis_card)
+
+        timeline_card = QFrame(objectName="glassCard")
+        timeline_layout = QVBoxLayout(timeline_card)
+        timeline_layout.setContentsMargins(16, 12, 16, 12)
+        timeline_layout.setSpacing(7)
+        timeline_heading = QLabel(
+            self.tr("CRONOLOGIA CAPTURII", "CAPTURE TIMELINE"),
+            objectName="cardCategory",
+        )
+        timeline_layout.addWidget(timeline_heading)
+        self.diagnostic_empty_state = QWidget()
+        empty_layout = QVBoxLayout(self.diagnostic_empty_state)
+        empty_layout.setContentsMargins(0, 5, 0, 5)
+        empty_layout.setSpacing(3)
+        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_icon = QLabel("◷", objectName="cardBigStat")
+        empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_icon.setStyleSheet("color: rgba(148, 163, 184, 0.75);")
+        empty_title = QLabel(
+            self.tr("Capturile tale vor apărea aici", "Your captures will appear here"),
+            objectName="cardTitle",
+        )
+        empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_hint = QLabel(
+            self.tr(
+                "Apasă «Prinde lagul» după ce observi o sacadare.",
+                "Press “Capture stutter” after noticing a stutter.",
+            ),
+            objectName="muted",
+        )
+        empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(empty_icon)
+        empty_layout.addWidget(empty_title)
+        empty_layout.addWidget(empty_hint)
+        timeline_layout.addWidget(self.diagnostic_empty_state, 1)
+        self.diagnostic_timeline = QListWidget()
+        self.diagnostic_timeline.setMaximumHeight(150)
+        self.diagnostic_timeline.hide()
+        timeline_layout.addWidget(self.diagnostic_timeline, 1)
+        layout.addWidget(timeline_card, 1)
+        return page
+
+    def start_stutter_diagnostics(self) -> None:
+        worker = self._stutter_worker
+        if worker is not None and worker.isRunning():
+            self._update_diagnostic_buffer_status()
+            return
+
+        recorder = self._stutter_recorder
+        if recorder is None:
+            recorder = StutterDiagnostics()
+            self._stutter_recorder = recorder
+        worker = StutterDiagnosticsWorker(recorder, self)
+        worker.sample_ready.connect(self.update_stutter_sample)
+        worker.capture_ready.connect(self.show_stutter_capture)
+        worker.capture_progress.connect(self.update_stutter_capture_progress)
+        worker.failed.connect(self.stutter_diagnostics_failed)
+        worker.finished.connect(
+            lambda current=worker: self._stutter_diagnostics_finished(current)
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._stutter_worker = worker
+        if self.diagnostic_monitor_status is not None:
+            self.diagnostic_monitor_status.setText(
+                self.tr("● Monitorizare activă în fundal", "● Background monitor active")
+            )
+        worker.start()
+
+    def stop_stutter_diagnostics(self) -> None:
+        worker = self._stutter_worker
+        if worker is None:
+            return
+        worker.stop_monitoring()
+        if worker.isRunning():
+            worker.wait(3000)
+        if self._stutter_worker is worker and not worker.isRunning():
+            self._stutter_worker = None
+
+    def _stutter_diagnostics_finished(
+        self, worker: StutterDiagnosticsWorker
+    ) -> None:
+        if self._stutter_worker is worker:
+            self._stutter_worker = None
+
+    def _update_diagnostic_buffer_status(self) -> None:
+        recorder = self._stutter_recorder
+        if recorder is None:
+            return
+        if self.diagnostic_buffer_status is not None:
+            self.diagnostic_buffer_status.setText(
+                self.tr(
+                    f"Buffer local  {recorder.sample_count} / 60 s",
+                    f"Local buffer  {recorder.sample_count} / 60 s",
+                )
+            )
+        if self.diagnostic_buffer_progress is not None:
+            self.diagnostic_buffer_progress.setValue(recorder.sample_count)
+        progress = recorder.capture_progress
+        if self.diagnostic_capture_button is not None:
+            self.diagnostic_capture_button.setEnabled(
+                recorder.sample_count >= 2 and progress is None
+            )
+
+    @Slot(object)
+    def update_stutter_sample(self, value: object) -> None:
+        if not isinstance(value, StutterSample):
+            return
+        self._update_diagnostic_buffer_status()
+        disk_rate = (
+            (value.disk_read_bytes_per_second or 0.0)
+            + (value.disk_write_bytes_per_second or 0.0)
+        )
+        if "cpu" in self._diagnostic_charts:
+            self._diagnostic_charts["cpu"].add_sample(value.cpu_percent)
+            self._diagnostic_charts["memory"].add_sample(value.memory_percent)
+            self._diagnostic_charts["disk"].add_sample(
+                disk_rate / (1024 * 1024)
+                if value.disk_read_bytes_per_second is not None
+                or value.disk_write_bytes_per_second is not None
+                else None
+            )
+            self._diagnostic_values["cpu"].setText(
+                f"{value.cpu_percent:.0f}%"
+            )
+            self._diagnostic_details["cpu"].setText(
+                self.tr(
+                    f"Nucleu maxim {value.max_core_percent:.0f}%",
+                    f"Busiest core {value.max_core_percent:.0f}%",
+                )
+            )
+            self._diagnostic_values["memory"].setText(
+                f"{value.memory_percent:.0f}%"
+            )
+            self._diagnostic_values["disk"].setText(
+                f"{disk_rate / (1024 * 1024):.1f} MB/s"
+                if value.disk_read_bytes_per_second is not None
+                or value.disk_write_bytes_per_second is not None
+                else "—"
+            )
+
+    def capture_diagnostic_window(self) -> None:
+        recorder = self._stutter_recorder
+        if recorder is None or recorder.sample_count < 2:
+            self.statusBar().showMessage(
+                self.tr(
+                    "Așteaptă câteva secunde până se formează bufferul de diagnosticare.",
+                    "Wait a few seconds for the diagnostic buffer to fill.",
+                ),
+                5000,
+            )
+            return
+        if not recorder.request_capture(post_samples=10):
+            return
+        if self.diagnostic_capture_button is not None:
+            self.diagnostic_capture_button.setEnabled(False)
+        if self.diagnostic_capture_progress is not None:
+            self.diagnostic_capture_progress.setValue(0)
+            self.diagnostic_capture_progress.setVisible(True)
+        if self.diagnostic_analysis_badge is not None:
+            self.diagnostic_analysis_badge.setText(
+                self.tr("CAPTURARE", "CAPTURING")
+            )
+        if self.diagnostic_analysis is not None:
+            self.diagnostic_analysis.setText(
+                self.tr(
+                    "Captură pornită: se păstrează istoricul recent și se mai colectează 10 secunde...",
+                    "Capture started: preserving recent history and collecting 10 more seconds...",
+                )
+            )
+        self._update_diagnostic_buffer_status()
+
+    @Slot(int, int)
+    def update_stutter_capture_progress(self, completed: int, total: int) -> None:
+        if self.diagnostic_capture_progress is None:
+            return
+        self.diagnostic_capture_progress.setMaximum(total)
+        self.diagnostic_capture_progress.setValue(completed)
+        self.diagnostic_capture_progress.setVisible(True)
+        self._update_diagnostic_buffer_status()
+
+    @Slot(object)
+    def show_stutter_capture(self, value: object) -> None:
+        if not isinstance(value, StutterCapture):
+            return
+        report = analyze_stutter_capture(value)
+        findings = []
+        for finding in report.findings:
+            if finding.category == "cpu":
+                process_note = (
+                    self.tr(
+                        f" Programul cu cea mai mare utilizare CPU în acel moment: {finding.process_name}. Asta este o asociere, nu dovada că programul a cauzat sacadarea.",
+                        f" Program with the highest CPU use at that moment: {finding.process_name}. This is a correlation, not proof it caused the stutter.",
+                    )
+                    if finding.process_name
+                    else self.tr(
+                        " Nu s-a evidențiat un program anume ca sursă a încărcării.",
+                        " No specific program stood out as the source of the load.",
+                    )
+                )
+                findings.append(
+                    self.tr(
+                        f"PROCESORUL A FOST FOARTE SOLICITAT\nUtilizarea totală a ajuns la {report.cpu_peak_percent:.0f}%, iar cel mai ocupat nucleu la {report.max_core_peak_percent:.0f}%. Când procesorul nu ține pasul cu jocul, pot apărea scăderi de FPS sau pauze scurte.{process_note}\nCe poți încerca: închide aplicațiile inutile din fundal și redu temporar setările jocului care solicită procesorul, apoi capturează din nou.",
+                        f"THE PROCESSOR WAS UNDER HEAVY LOAD\nTotal CPU use reached {report.cpu_peak_percent:.0f}%, and the busiest core reached {report.max_core_peak_percent:.0f}%. If the processor cannot keep up with the game, FPS drops or brief pauses can occur.{process_note}\nTry this: close unnecessary background apps and temporarily lower CPU-heavy game settings, then capture again.",
+                    )
+                )
+            elif finding.category == "memory":
+                process_note = (
+                    self.tr(
+                        f" Programul care folosea cea mai multă memorie: {finding.process_name}. Este o asociere, nu dovada că el a provocat sacadarea.",
+                        f" Program using the most memory: {finding.process_name}. This is a correlation, not proof it caused the stutter.",
+                    )
+                    if finding.process_name
+                    else ""
+                )
+                findings.append(
+                    self.tr(
+                        f"MEMORIA RAM A FOST APROAPE PLINĂ\nEra utilizată în proporție de {report.memory_peak_percent:.0f}%. Când rămâne puțină memorie liberă, Windows poate muta date pe disc și jocul se poate opri pentru scurt timp.{process_note}\nCe poți încerca: închide programele pe care nu le folosești și verifică dacă problema se repetă.",
+                        f"RAM WAS NEARLY FULL\n{report.memory_peak_percent:.0f}% was in use. When little memory is free, Windows may move data to disk and the game can pause briefly.{process_note}\nTry this: close apps you are not using and check whether the stutter repeats.",
+                    )
+                )
+            elif finding.category == "disk":
+                disk_peak = report.disk_peak_bytes_per_second / (1024 * 1024)
+                process_note = (
+                    self.tr(
+                        f" Programul cu cea mai mare activitate pe disc atunci: {finding.process_name}. Este o asociere, nu dovada că el a provocat sacadarea.",
+                        f" Program with the most disk activity at that moment: {finding.process_name}. This is a correlation, not proof it caused the stutter.",
+                    )
+                    if finding.process_name
+                    else ""
+                )
+                findings.append(
+                    self.tr(
+                        f"DISCUL A LUCRAT INTENS\nS-au citit sau scris până la {disk_peak:.0f} MB de date pe secundă.{process_note} Asta poate coincide cu încărcarea resurselor jocului, dar viteza mare singură nu dovedește că discul a blocat jocul.\nCe poți încerca: oprește temporar descărcările și copiile de fișiere în timpul jocului și verifică dacă sacadarea dispare.",
+                        f"THE DRIVE WAS BUSY\nUp to {disk_peak:.0f} MB of data per second was being read or written.{process_note} This can coincide with game asset loading, but high throughput alone does not prove the drive stalled the game.\nTry this: pause downloads and file copies while gaming, then check whether the stutter goes away.",
+                    )
+                )
+        if not findings:
+            findings.append(
+                self.tr(
+                    "NU AM GĂSIT UN VINOVAT CLAR\nÎn timpul capturii, procesorul, memoria RAM și activitatea discului nu au trecut pragurile de alertă. Sacadarea poate ține de placa video, driver, temperatură, rețea sau joc; este posibil și ca vârful să fi fost prea scurt pentru a fi prins.\nCe poți încerca: capturează din nou imediat după următoarea sacadare. Acest monitor nu măsoară direct FPS-ul, timpul fiecărui cadru, placa video sau temperatura.",
+                    "NO CLEAR CAUSE FOUND\nDuring this capture, CPU, RAM, and disk activity did not cross the alert thresholds. The stutter may be related to the GPU, a driver, temperature, network, or the game; the spike may also have been too brief to catch.\nTry this: capture again immediately after the next stutter. This monitor does not directly measure FPS, frame time, GPU, or temperature.",
+                )
+            )
+
+        suspect_lines = []
+        for process in report.suspects:
+            io_rate = (process.read_bytes_per_second or 0.0) + (
+                process.write_bytes_per_second or 0.0
+            )
+            suspect_lines.append(
+                self.tr(
+                    f"{process.name} (PID {process.pid}) • CPU {process.cpu_percent:.1f}% • RAM {process.memory_bytes / (1024 * 1024):.0f} MB • I/O {io_rate / (1024 * 1024):.1f} MB/s",
+                    f"{process.name} (PID {process.pid}) • CPU {process.cpu_percent:.1f}% • RAM {process.memory_bytes / (1024 * 1024):.0f} MB • I/O {io_rate / (1024 * 1024):.1f} MB/s",
+                )
+            )
+        summary = self.tr(
+            "Pe înțelesul tuturor — indicii observate:\n\n",
+            "In plain language — clues observed:\n\n",
+        ) + "\n\n".join(findings)
+        summary += self.tr(
+            "\n\nNotă: valorile sunt vârfurile din toată perioada capturată (istoricul recent și cele 10 secunde de după apăsare), nu neapărat din secunda exactă a sacadării. Corelația nu dovedește cauza.",
+            "\n\nNote: these are peaks across the whole capture (recent history plus 10 seconds after pressing capture), not necessarily the exact second of the stutter. Correlation does not prove cause.",
+        )
+        if suspect_lines:
+            summary += (
+                "\n\n"
+                + self.tr(
+                    "Alte programe active (nu înseamnă automat că ele au cauzat problema):",
+                    "Other active programs (this does not automatically mean they caused the issue):",
+                )
+                + "\n"
+            )
+            summary += "\n".join(suspect_lines)
+        if self.diagnostic_analysis is not None:
+            self.diagnostic_analysis.setText(summary)
+        if self.diagnostic_analysis_badge is not None:
+            if report.findings:
+                self.diagnostic_analysis_badge.setObjectName("cardStatusTag")
+                self.diagnostic_analysis_badge.setText(
+                    self.tr("POSIBILE INDICII", "POSSIBLE CLUES")
+                )
+            else:
+                self.diagnostic_analysis_badge.setObjectName(
+                    "cardStatusTagWarning"
+                )
+                self.diagnostic_analysis_badge.setText(
+                    self.tr("FĂRĂ VÂRF CLAR", "NO CLEAR SPIKE")
+                )
+            self.diagnostic_analysis_badge.style().unpolish(
+                self.diagnostic_analysis_badge
+            )
+            self.diagnostic_analysis_badge.style().polish(
+                self.diagnostic_analysis_badge
+            )
+
+        if self.diagnostic_timeline is not None:
+            self.diagnostic_timeline.clear()
+            for sample in value.samples:
+                sample_disk = (
+                    (sample.disk_read_bytes_per_second or 0.0)
+                    + (sample.disk_write_bytes_per_second or 0.0)
+                ) / (1024 * 1024)
+                timestamp = sample.timestamp.astimezone().strftime("%H:%M:%S")
+                self.diagnostic_timeline.addItem(
+                    self.tr(
+                        f"{timestamp} • CPU {sample.cpu_percent:.0f}% (nucleu {sample.max_core_percent:.0f}%) • RAM {sample.memory_percent:.0f}% • disc {sample_disk:.1f} MB/s",
+                        f"{timestamp} • CPU {sample.cpu_percent:.0f}% (core {sample.max_core_percent:.0f}%) • memory {sample.memory_percent:.0f}% • disk {sample_disk:.1f} MB/s",
+                    )
+                )
+            self.diagnostic_timeline.show()
+        if self.diagnostic_empty_state is not None:
+            self.diagnostic_empty_state.hide()
+        if self.diagnostic_capture_progress is not None:
+            self.diagnostic_capture_progress.setVisible(False)
+        if self.diagnostic_capture_button is not None:
+            self.diagnostic_capture_button.setEnabled(True)
+        self.statusBar().showMessage(
+            self.tr(
+                f"Captura analizată: {len(value.samples)} mostre. Indiciile nu reprezintă un diagnostic cert.",
+                f"Capture analyzed: {len(value.samples)} samples. Findings are not a definitive diagnosis.",
+            ),
+            10000,
+        )
+
+    def stutter_diagnostics_failed(self, error: str) -> None:
+        if self.diagnostic_monitor_status is not None:
+            self.diagnostic_monitor_status.setText(
+                self.tr(
+                    f"● Monitor oprit: {error}",
+                    f"● Monitor stopped: {error}",
+                )
+            )
+        if self.diagnostic_capture_progress is not None:
+            self.diagnostic_capture_progress.setVisible(False)
+        if self.diagnostic_capture_button is not None:
+            self.diagnostic_capture_button.setEnabled(False)
+
+    def start_hardware_monitor(self) -> None:
+        worker = self._hardware_monitor_worker
+        if worker is not None and worker.isRunning():
+            return
+
+        if self.hardware_monitor_status is not None:
+            self.hardware_monitor_status.setText(
+                self.tr("● Se conectează la senzori...", "● Connecting to sensors...")
+            )
+        worker = HardwareMonitorWorker(ROOT, self)
+        worker.sample_ready.connect(self.update_hardware_monitor)
+        worker.status_changed.connect(self._hardware_monitor_status_changed)
+        worker.failed.connect(self._hardware_monitor_failed)
+        worker.finished.connect(
+            lambda current=worker: self._hardware_monitor_finished(current)
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._hardware_monitor_worker = worker
+        worker.start()
+
+    def stop_hardware_monitor(self) -> None:
+        worker = self._hardware_monitor_worker
+        if worker is None:
+            return
+        worker.stop_monitoring()
+        if worker.isRunning():
+            worker.wait(3000)
+        if self._hardware_monitor_worker is worker and not worker.isRunning():
+            self._hardware_monitor_worker = None
+
+    def refresh_hardware_monitor(self) -> None:
+        self.stop_hardware_monitor()
+        self.start_hardware_monitor()
+
+    def _hardware_monitor_finished(self, worker: HardwareMonitorWorker) -> None:
+        if self._hardware_monitor_worker is worker:
+            self._hardware_monitor_worker = None
+
+    def _hardware_monitor_status_changed(self, status: str) -> None:
+        if self.hardware_monitor_status is None:
+            return
+        if status == "connected":
+            self.hardware_monitor_status.setText(
+                self.tr("● Senzori LHM conectați", "● LHM sensors connected")
+            )
+            self.hardware_monitor_message.setText(
+                self.tr(
+                    "Monitorizare locală activă. Valorile sunt doar citite; unele "
+                    "componente pot să nu expună toți senzorii.",
+                    "Local monitoring is active. Values are read-only; some "
+                    "components may not expose every sensor.",
+                )
+            )
+            return
+
+        message = status.partition(": ")[2] or status
+        self.hardware_monitor_status.setText(
+            self.tr(
+                "● Monitorizare de bază • senzori limitați",
+                "● Basic monitoring • limited sensors",
+            )
+        )
+        self.hardware_monitor_message.setText(
+            self.tr(
+                f"LibreHardwareMonitor nu este disponibil: {message}. CPU, RAM și "
+                "activitatea discului continuă să fie măsurate.",
+                f"LibreHardwareMonitor is unavailable: {message}. CPU, RAM, and "
+                "disk activity are still measured.",
+            )
+        )
+
+    def _hardware_monitor_failed(self, error: str) -> None:
+        if self.hardware_monitor_status is not None:
+            self.hardware_monitor_status.setText(
+                self.tr("● Eroare de monitorizare", "● Monitoring error")
+            )
+        if hasattr(self, "hardware_monitor_message"):
+            self.hardware_monitor_message.setText(error)
+
+    def update_hardware_monitor(self, value: object) -> None:
+        if self.current_page != "Hardware" or not isinstance(value, HardwareSnapshot):
+            return
+        cards = self._hardware_metric_cards
+        if not cards:
+            return
+
+        sensors = value.sensors
+        cpu_temp = find_sensor(
+            sensors, "Cpu", "Temperature", ("package", "tctl", "die", "core")
+        )
+        cpu_clock = find_sensor(
+            sensors, "Cpu", "Clock", ("core #0", "core", "average")
+        )
+        gpu_load = find_sensor(sensors, "Gpu", "Load", ("core", "gpu"))
+        gpu_temp = find_sensor(
+            sensors, "Gpu", "Temperature", ("core", "hot spot", "edge")
+        )
+        gpu_clock = find_sensor(sensors, "Gpu", "Clock", ("core", "gpu"))
+        gpu_memory = find_sensor(
+            sensors, "Gpu", "Data", ("memory used", "memory")
+        )
+        ram_temp = find_sensor(sensors, "Memory", "Temperature")
+        storage_temp = find_sensor(sensors, "Storage", "Temperature")
+
+        cpu_details = [
+            self.tr(
+                f"{len(value.per_core_percent)} fire logice",
+                f"{len(value.per_core_percent)} logical threads",
+            )
+        ]
+        if cpu_clock is not None:
+            cpu_details.append(f"{cpu_clock.value:.0f} MHz")
+        elif value.cpu_frequency_mhz is not None:
+            cpu_details.append(f"{value.cpu_frequency_mhz:.0f} MHz")
+        if cpu_temp is not None:
+            cpu_details.append(f"{cpu_temp.value:.0f} °C")
+        cpu_fans = [
+            sensor for sensor in sensors if sensor.sensor_type.casefold() == "fan"
+        ]
+        if cpu_fans:
+            cpu_details.append(
+                self.tr(
+                    f"{cpu_fans[0].value:.0f} RPM • {cpu_fans[0].name}",
+                    f"{cpu_fans[0].value:.0f} RPM • {cpu_fans[0].name}",
+                )
+            )
+        cards["cpu"].update_metric(
+            f"{value.cpu_percent:.0f}%",
+            " • ".join(cpu_details),
+            value.cpu_percent,
+        )
+
+        gpu_present = any(
+            sensor.device_type.casefold().startswith("gpu") for sensor in sensors
+        )
+        gpu_details = []
+        if gpu_temp is not None:
+            gpu_details.append(f"{gpu_temp.value:.0f} °C")
+        if gpu_clock is not None:
+            gpu_details.append(f"{gpu_clock.value:.0f} MHz")
+        if gpu_memory is not None:
+            gpu_details.append(
+                self.tr(
+                    f"memorie video {self._format_sensor_value(gpu_memory)}",
+                    f"video memory {self._format_sensor_value(gpu_memory)}",
+                )
+            )
+        if not gpu_present:
+            gpu_value_text = self.tr("Indisponibil", "Unavailable")
+            gpu_details.append(
+                self.tr(
+                    "Nu a fost detectat un senzor GPU compatibil.",
+                    "No compatible GPU sensor was detected.",
+                )
+            )
+        elif gpu_load is not None:
+            gpu_value_text = f"{gpu_load.value:.0f}%"
+        else:
+            gpu_value_text = self.tr("Fără date", "No reading")
+            gpu_details.append(
+                self.tr(
+                    "Placa video nu expune utilizarea GPU.",
+                    "The graphics card does not expose GPU utilization.",
+                )
+            )
+        cards["gpu"].update_metric(
+            gpu_value_text,
+            " • ".join(gpu_details) or self.tr("Senzor GPU detectat", "GPU sensor detected"),
+            gpu_load.value if gpu_load is not None else None,
+        )
+
+        memory_used = value.memory_total_bytes - value.memory_available_bytes
+        memory_details = self.tr(
+            f"{self._format_bytes(memory_used)} folosiți din "
+            f"{self._format_bytes(value.memory_total_bytes)} • "
+            f"{self._format_bytes(value.memory_available_bytes)} disponibili",
+            f"{self._format_bytes(memory_used)} used of "
+            f"{self._format_bytes(value.memory_total_bytes)} • "
+            f"{self._format_bytes(value.memory_available_bytes)} available",
+        )
+        if ram_temp is not None:
+            memory_details += f" • {ram_temp.value:.0f} °C"
+        cards["memory"].update_metric(
+            f"{value.memory_used_percent:.0f}%",
+            memory_details,
+            value.memory_used_percent,
+        )
+
+        read_rate = value.disk_read_bytes_per_second
+        write_rate = value.disk_write_bytes_per_second
+        throughput = sum(rate for rate in (read_rate, write_rate) if rate is not None)
+        storage_details = self.tr(
+            f"Citire {self._format_rate(read_rate)} • scriere {self._format_rate(write_rate)}",
+            f"Read {self._format_rate(read_rate)} • write {self._format_rate(write_rate)}",
+        )
+        if storage_temp is not None:
+            storage_details += self.tr(
+                f" • {storage_temp.device}: {storage_temp.value:.0f} °C",
+                f" • {storage_temp.device}: {storage_temp.value:.0f} °C",
+            )
+        cards["storage"].update_metric(
+            self.tr("Activitate disc", "Disk activity"),
+            storage_details,
+            throughput / (1024 * 1024)
+            if read_rate is not None or write_rate is not None
+            else None,
+        )
+        self._update_hardware_sensor_list(sensors)
+
+    def _update_hardware_sensor_list(
+        self, sensors: tuple[SensorReading, ...]
+    ) -> None:
+        sensor_list = self.hardware_sensor_list
+        if sensor_list is None:
+            return
+        desired = {
+            sensor.identifier: sensor
+            for sensor in sensors[:120]
+        }
+        for identifier in tuple(self._hardware_sensor_items):
+            if identifier not in desired:
+                item = self._hardware_sensor_items.pop(identifier)
+                row = sensor_list.row(item)
+                if row >= 0:
+                    sensor_list.takeItem(row)
+        for identifier, sensor in desired.items():
+            text = (
+                f"{sensor.device} • {sensor.name}: "
+                f"{self._format_sensor_value(sensor)}"
+            )
+            item = self._hardware_sensor_items.get(identifier)
+            if item is None:
+                item = QListWidgetItem(text)
+                item.setData(Qt.ItemDataRole.UserRole, identifier)
+                self._hardware_sensor_items[identifier] = item
+                sensor_list.addItem(item)
+            elif item.text() != text:
+                item.setText(text)
+
+    @staticmethod
+    def _format_bytes(value: float | int) -> str:
+        amount = float(value)
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if amount < 1024 or unit == "TB":
+                return f"{amount:.1f} {unit}"
+            amount /= 1024
+        return f"{amount:.1f} TB"
+
+    @classmethod
+    def _format_rate(cls, value: float | None) -> str:
+        return cls._format_bytes(value) + "/s" if value is not None else "—"
+
+    @classmethod
+    def _format_sensor_value(cls, sensor: SensorReading) -> str:
+        units = {
+            "temperature": "°C",
+            "load": "%",
+            "clock": "MHz",
+            "frequency": "Hz",
+            "fan": "RPM",
+            "power": "W",
+            "voltage": "V",
+            "current": "A",
+            "flow": "L/h",
+            "noise": "dBA",
+            "humidity": "%",
+        }
+        sensor_type = sensor.sensor_type.casefold()
+        if sensor_type == "data":
+            return cls._format_bytes(sensor.value)
+        if sensor_type == "throughput":
+            return cls._format_bytes(sensor.value) + "/s"
+        unit = units.get(sensor_type, "")
+        return f"{sensor.value:.1f}{' ' + unit if unit else ''}"
+
     def page_home(self) -> QWidget:
         """
         CleanMyMac-inspired dashboard page:
@@ -1775,22 +3848,25 @@ class WinTweaker(QMainWindow):
            - Startup Programs (number of autorun apps, open startup manager)
            - RAM Memory (real-time usage %, 1-click optimize)
            - WinGet & Apps (installed software inventory)
-        3. Collapsible detailed hardware specs and battery wear diagnostics.
+        3. Side-by-side latency benchmark and Auto-Game Booster cards.
+        4. Collapsible detailed hardware specs and battery wear diagnostics.
         """
+        self._home_page_generation += 1
+        home_page_generation = self._home_page_generation
         scroll = SmoothScrollArea()
         scroll.setWidgetResizable(True)
         container = QWidget()
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(4, 4, 4, 12)
-        layout.setSpacing(14)
+        layout.setContentsMargins(6, 6, 6, 16)
+        layout.setSpacing(16)
 
         # -------------------------------------------------------------
         # 1. HERO CARD: SMART CARE / SYSTEM STATUS
         # -------------------------------------------------------------
         hero = QFrame(objectName="heroCard")
         hero_layout = QHBoxLayout(hero)
-        hero_layout.setContentsMargins(22, 18, 22, 18)
-        hero_layout.setSpacing(18)
+        hero_layout.setContentsMargins(26, 20, 26, 20)
+        hero_layout.setSpacing(22)
 
         hero_left = QVBoxLayout()
         hero_left.setSpacing(6)
@@ -1857,8 +3933,10 @@ class WinTweaker(QMainWindow):
         # 2. 2x2 GLASSMORPHIC INTERACTIVE DASHBOARD GRID
         # -------------------------------------------------------------
         grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(14)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(16)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
 
         # Card 1: Junk Files / Temporary Cleanup
         self.junk_card = GlassCard(
@@ -1894,14 +3972,7 @@ class WinTweaker(QMainWindow):
         grid.addWidget(self.ram_card, 0, 1)
 
         # Card 3: Startup Management
-        try:
-            startup_items = get_startup_entries()
-            startup_count = len(startup_items)
-            startup_enabled = sum(1 for e in startup_items if e.get("enabled"))
-        except Exception:
-            startup_count = 0
-            startup_enabled = 0
-        startup_stat = f"{startup_enabled} / {startup_count}"
+        startup_stat = "—"
         startup_sub = self.tr("Aplicații active la pornire", "Active autorun apps")
         self.startup_card = GlassCard(
             title=self.tr("Programe Startup", "Startup Programs"),
@@ -1916,6 +3987,28 @@ class WinTweaker(QMainWindow):
         self.startup_card.set_dark_mode(self.dark_mode)
         self.startup_card.clicked.connect(self.open_startup)
         grid.addWidget(self.startup_card, 1, 0)
+        startup_card = self.startup_card
+
+        def load_startup_summary() -> tuple[int, int]:
+            startup_items = get_startup_entries()
+            return sum(1 for item in startup_items if item.get("enabled")), len(startup_items)
+
+        def update_startup_summary(result: object) -> None:
+            if (
+                home_page_generation != self._home_page_generation
+                or "Home" not in self._page_cache
+            ):
+                return
+            if not isinstance(result, tuple) or len(result) != 2:
+                self.statusBar().showMessage(
+                    self.tr("Nu s-a putut actualiza numărul aplicațiilor Startup.", "Could not update the startup app count."),
+                    8000,
+                )
+                return
+            enabled_count, total_count = result
+            startup_card.update_data(big_stat=f"{int(enabled_count)} / {int(total_count)}")
+
+        self.run_background_task(load_startup_summary, update_startup_summary, silent=True)
 
         # Card 4: WinGet Software Hub
         self.apps_card = GlassCard(
@@ -1932,7 +4025,84 @@ class WinTweaker(QMainWindow):
         self.apps_card.clicked.connect(lambda: self.show_page("Winget"))
         grid.addWidget(self.apps_card, 1, 1)
 
+        self.latency_card = GlassCard(
+            title=self.tr("Scor rapid / Latencymeter", "Quick System Score / Latencymeter"),
+            category=self.tr("Benchmark • 5 secunde", "Benchmark • 5 seconds"),
+            big_stat="—",
+            stat_sub=self.tr("CPU • RAM • Disk Read/Write", "CPU • RAM • Disk Read/Write"),
+            status_tag=self.tr("● Rulează Înainte", "● Run Before"),
+            accent_color=ACCENT_ORANGE,
+            icon_symbol="⌁",
+            action_hint=self.tr("Testează ➔", "Test ➔"),
+        )
+        self.latency_card.set_dark_mode(self.dark_mode)
+        self.latency_card.clicked.connect(self.run_latency_benchmark)
+
+        self.latency_progress = QProgressBar()
+        self.latency_progress.setRange(0, 100)
+        self.latency_progress.setValue(0)
+        self.latency_progress.setTextVisible(False)
+        self.latency_progress.setFixedHeight(6)
+        self.latency_progress.setStyleSheet("""
+            QProgressBar {
+                background: rgba(148, 163, 184, 0.14);
+                border: none;
+                border-radius: 3px;
+            }
+            QProgressBar::chunk {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                    stop:0 #f59e0b, stop:0.55 #fb923c, stop:1 #10b981);
+                border-radius: 3px;
+            }
+        """)
+        self.latency_card._layout.insertWidget(4, self.latency_progress)
+
+        latency_metrics = QHBoxLayout()
+        latency_metrics.setSpacing(8)
+        self.latency_cpu_label = QLabel(self.tr("CPU —", "CPU —"), objectName="cardBigStatSub")
+        self.latency_ram_label = QLabel(self.tr("RAM —", "RAM —"), objectName="cardBigStatSub")
+        self.latency_disk_label = QLabel(self.tr("DISK —", "DISK —"), objectName="cardBigStatSub")
+        for metric_label in (self.latency_cpu_label, self.latency_ram_label, self.latency_disk_label):
+            metric_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            metric_label.setMinimumHeight(28)
+            metric_label.setStyleSheet(
+                "border-radius: 8px; padding: 5px 8px; "
+                "background: rgba(148, 163, 184, 0.09); "
+                "border: 1px solid rgba(148, 163, 184, 0.16);"
+            )
+            latency_metrics.addWidget(metric_label, 1)
+        self.latency_card._layout.insertLayout(5, latency_metrics)
+        self.latency_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        grid.addWidget(self.latency_card, 2, 0)
+
+        self.temp_load_card = GlassCard(
+            title=self.tr("CPU / GPU — TEMP & LOAD", "CPU / GPU — TEMP & LOAD"),
+            category=self.tr("Live", "Live"),
+            big_stat=self.tr("CPU —", "CPU —"),
+            stat_sub=self.tr("Se măsoară...", "Measuring..."),
+            status_tag=self.tr("● Live", "● Live"),
+            accent_color=ACCENT_ORANGE,
+            icon_symbol="🌡",
+            action_hint=self.tr("Detalii ➔", "Details ➔"),
+        )
+        self.temp_load_card.set_dark_mode(self.dark_mode)
+        self.temp_load_card.clicked.connect(lambda: self.show_page("Hardware"))
+        grid.addWidget(self.temp_load_card, 2, 1)
+        old_temp_timer = getattr(self, "_temp_load_timer", None)
+        if old_temp_timer is not None:
+            old_temp_timer.stop()
+            old_temp_timer.deleteLater()
+        self._temp_load_timer = QTimer(self)
+        self._temp_load_timer.setInterval(2000)
+        self._temp_load_timer.timeout.connect(self.refresh_temp_load)
+        self._temp_load_timer.start()
+        self.refresh_temp_load()
+
+        self.disk_health_card = self._build_disk_health_card()
+        grid.addWidget(self.disk_health_card, 3, 0, 1, 2)
+
         layout.addLayout(grid)
+        self.refresh_disk_health()
 
         # Trigger background estimate of temp files to populate junk card
         self.estimate_temp_files_dashboard()
@@ -1952,14 +4122,22 @@ class WinTweaker(QMainWindow):
         specs_header.addStretch()
         specs_layout.addLayout(specs_header)
 
-        if self._home_detailed_cache is None and not self._home_specs_pending:
-            self._home_specs_pending = True
-            self.run_background_task(
-                get_hardware_info,
-                self._home_specs_loaded,
-                silent=True,
+        if self._home_detailed_cache is None:
+            self._home_detailed_cache = (
+                {},
+                {
+                    "available": False,
+                    "message": self.tr("Se colectează informațiile despre baterie...", "Collecting battery information..."),
+                },
             )
-            self._home_detailed_cache = ({}, {"available": False, "message": self.tr("Se colectează informațiile de sistem...", "Collecting system information...")})
+        if not self._home_specs_pending and not self._home_detailed_cache[0]:
+            self._home_specs_pending = True
+            self.run_background_task(get_system_specs, self._home_specs_loaded, silent=True)
+        if not self._home_battery_pending:
+            battery = self._home_detailed_cache[1]
+            if not battery.get("available") and "message" in battery:
+                self._home_battery_pending = True
+                self.run_background_task(get_battery_status, self._home_battery_loaded, silent=True)
 
         detailed, battery = self._home_detailed_cache
         cpu = detailed.get("cpu") or {}
@@ -2019,38 +4197,75 @@ class WinTweaker(QMainWindow):
         layout.addWidget(specs)
 
         # Detailed Battery Wear card
-        layout.addWidget(self._build_battery_card(battery))
+        self._battery_card = self._build_battery_card(battery)
+        layout.addWidget(self._battery_card)
 
         scroll.setWidget(container)
         return scroll
 
     def estimate_temp_files_dashboard(self) -> None:
         """Estimate temporary files in the background without freezing the UI or tearing down widgets."""
-        if self._background_task_running:
+        if (
+            self._background_task_running
+            or self._junk_estimate_running
+            or self._junk_cleanup_running
+        ):
             return
+        self._junk_estimate_running = True
+        self._junk_estimate_generation += 1
+        generation = self._junk_estimate_generation
 
         def task():
             return estimate_temp_cleanup()
 
         def on_done(estimate):
-            try:
-                if getattr(self, "current_page", "") != "Home":
-                    return
-                if hasattr(self, "junk_card") and self.junk_card and estimate:
-                    self._junk_size_bytes = estimate.bytes_total
-                    formatted = format_byte_size(estimate.bytes_total)
-                    self.junk_card.update_data(
-                        big_stat=formatted,
-                        stat_sub=self.tr(f"{estimate.file_count} fișiere temporare", f"{estimate.file_count} temporary files"),
-                        status_tag=self.tr("● Curățare recomandată", "● Cleanup recommended") if estimate.bytes_total > 500 * 1024 * 1024 else self.tr("● Curat", "● Clean"),
-                    )
-            except Exception:
-                pass
+            self._junk_estimate_running = False
+            if generation != self._junk_estimate_generation:
+                if (
+                    not self._junk_cleanup_running
+                    and getattr(self, "current_page", "") == "Home"
+                ):
+                    QTimer.singleShot(0, self.estimate_temp_files_dashboard)
+                return
+            if self._junk_cleanup_running or getattr(self, "current_page", "") != "Home":
+                return
+            self._junk_size_bytes = estimate.bytes_total
+            self._junk_file_count = estimate.file_count
+            self.junk_card.update_data(
+                big_stat=format_byte_size(estimate.bytes_total),
+                stat_sub=self.tr(
+                    f"{estimate.file_count} fișiere temporare",
+                    f"{estimate.file_count} temporary files",
+                ),
+                status_tag=self.tr("● Curățare recomandată", "● Cleanup recommended")
+                if estimate.bytes_total > 500 * 1024 * 1024
+                else self.tr("● Curat", "● Clean"),
+            )
 
-        self.run_background_task(task, on_done, silent=True)
+        def on_failed(_error: str) -> None:
+            self._junk_estimate_running = False
+            if (
+                generation != self._junk_estimate_generation
+                and not self._junk_cleanup_running
+                and getattr(self, "current_page", "") == "Home"
+            ):
+                QTimer.singleShot(0, self.estimate_temp_files_dashboard)
+
+        if not self.run_background_task(
+            task,
+            on_done,
+            silent=True,
+            on_failed=on_failed,
+        ):
+            self._junk_estimate_running = False
 
     def trigger_junk_cleanup(self) -> None:
         """Execute Junk / Temp file cleanup directly without popup dialogs."""
+        if self._junk_cleanup_running:
+            return
+
+        self._junk_cleanup_running = True
+        self._junk_estimate_generation += 1
         formatted = format_byte_size(self._junk_size_bytes) if self._junk_size_bytes else self.tr("fișierele temporare", "temporary files")
         self.statusBar().showMessage(self.tr(f"Curățarea fișierelor temporare ({formatted}) este în curs...", f"Cleaning temporary files ({formatted}) in progress..."), 5000)
         if hasattr(self, "junk_card"):
@@ -2059,39 +4274,141 @@ class WinTweaker(QMainWindow):
                 status_tag=self.tr("● În curs de curățare...", "● Cleaning in progress..."),
             )
 
-        def on_cleanup_done(res):
-            if not res:
-                return
-            deleted_cnt = getattr(res, "deleted_files", 0)
-            deleted_bytes = getattr(res, "deleted_bytes", 0)
-            self._junk_size_bytes = 0
+        def restore_card(status_tag: str) -> None:
             if hasattr(self, "junk_card"):
                 self.junk_card.update_data(
-                    big_stat="0 B",
-                    stat_sub=self.tr(f"{deleted_cnt} fișiere eliminate", f"{deleted_cnt} files removed"),
-                    status_tag=self.tr("● Curățat cu succes", "● Cleaned successfully"),
+                    big_stat=format_byte_size(self._junk_size_bytes),
+                    stat_sub=self.tr(
+                        f"{self._junk_file_count} fișiere temporare",
+                        f"{self._junk_file_count} temporary files",
+                    ),
+                    status_tag=status_tag,
                 )
+
+        def on_cleanup_failed(error: str) -> None:
+            self._junk_cleanup_running = False
+            restore_card(self.tr("● Curățarea a eșuat", "● Cleanup failed"))
             self.statusBar().showMessage(
                 self.tr(
+                    f"Curățarea fișierelor temporare a eșuat: {error}",
+                    f"Temporary file cleanup failed: {error}",
+                ),
+                10000,
+            )
+
+        def on_cleanup_done(res: object) -> None:
+            self._junk_cleanup_running = False
+            if not isinstance(res, TempCleanupResult):
+                on_cleanup_failed(
+                    self.tr("Rezultat invalid.", "Invalid cleanup result.")
+                )
+                return
+
+            deleted_cnt = res.deleted_files
+            deleted_bytes = res.deleted_bytes
+            self._junk_size_bytes = 0
+            self._junk_file_count = 0
+            if res.skipped:
+                stat_sub = self.tr(
+                    f"{deleted_cnt} eliminate • {res.skipped} omise (în uz sau inaccesibile)",
+                    f"{deleted_cnt} removed • {res.skipped} skipped (in use or inaccessible)",
+                )
+                status_tag = self.tr("● Curățare parțială", "● Partially cleaned")
+            elif deleted_cnt:
+                stat_sub = self.tr(
+                    f"{deleted_cnt} fișiere eliminate",
+                    f"{deleted_cnt} files removed",
+                )
+                status_tag = self.tr("● Curățat", "● Cleaned")
+            else:
+                stat_sub = self.tr(
+                    "Nu au fost găsite fișiere temporare",
+                    "No temporary files found",
+                )
+                status_tag = self.tr("● Curat", "● Clean")
+            if hasattr(self, "junk_card"):
+                self.junk_card.update_data(
+                    big_stat=format_byte_size(deleted_bytes),
+                    stat_sub=stat_sub,
+                    status_tag=status_tag,
+                )
+            if res.skipped:
+                message = self.tr(
+                    f"Curățare parțială: {deleted_cnt} fișiere șterse, {res.skipped} omise.",
+                    f"Partial cleanup: {deleted_cnt} files deleted, {res.skipped} skipped.",
+                )
+            elif deleted_cnt:
+                message = self.tr(
                     f"Curățare finalizată: {deleted_cnt} fișiere șterse ({format_byte_size(deleted_bytes)} eliberați).",
                     f"Cleanup complete: {deleted_cnt} files deleted ({format_byte_size(deleted_bytes)} freed).",
-                ),
-                8000,
-            )
+                )
+            else:
+                message = self.tr(
+                    "Nu au fost găsite fișiere temporare de șters.",
+                    "No temporary files were found to delete.",
+                )
+            self.statusBar().showMessage(message, 8000)
             QTimer.singleShot(1000, self.estimate_temp_files_dashboard)
 
-        self.run_background_task(purge_temp_files, on_cleanup_done)
+        started = self.run_background_task(
+            purge_temp_files,
+            on_cleanup_done,
+            on_failed=on_cleanup_failed,
+        )
+        if not started:
+            self._junk_cleanup_running = False
+            restore_card(self.tr("● Pregătit pentru curățare", "● Ready to clean"))
 
     def _home_specs_loaded(self, payload: object) -> None:
-        """Receive the detailed specs collected on a background thread without tearing down the page."""
-        try:
-            detailed, battery = payload
-            self._home_detailed_cache = (detailed or {}, battery or {"available": False})
-            self._home_specs_pending = False
-            if getattr(self, "current_page", "") == "Home":
-                self._update_home_specs_in_place()
-        except Exception:
-            pass
+        """Store hardware details without waiting for the battery query."""
+        self._home_specs_pending = False
+        detailed = payload if isinstance(payload, dict) else {}
+        _, battery = getattr(self, "_home_detailed_cache", ({}, {"available": False}))
+        self._home_detailed_cache = (detailed, battery)
+        if getattr(self, "current_page", "") == "Home":
+            self._update_home_specs_in_place()
+
+    def _home_battery_loaded(self, payload: object) -> None:
+        """Render the latest battery data and continue polling while a battery is available."""
+        self._home_battery_pending = False
+        battery = payload if isinstance(payload, dict) else {"available": False}
+        detailed, previous_battery = getattr(self, "_home_detailed_cache", ({}, {"available": False}))
+        self._home_detailed_cache = (detailed, battery)
+        if battery.get("available"):
+            self._home_battery_refresh_timer.start()
+        else:
+            self._home_battery_refresh_timer.stop()
+        if battery != previous_battery and getattr(self, "current_page", "") == "Home":
+            self._update_home_battery_in_place()
+
+    def _refresh_home_battery_status(self) -> None:
+        if self._home_battery_pending:
+            return
+        self._home_battery_pending = True
+        if not self.run_background_task(
+            get_battery_status,
+            self._home_battery_loaded,
+            silent=True,
+        ):
+            self._home_battery_pending = False
+
+    def _update_home_battery_in_place(self) -> None:
+        old_card = getattr(self, "_battery_card", None)
+        if old_card is None:
+            return
+        parent = old_card.parentWidget()
+        layout = parent.layout() if parent is not None else None
+        if layout is None:
+            return
+        index = layout.indexOf(old_card)
+        if index < 0:
+            return
+        _, battery = getattr(self, "_home_detailed_cache", ({}, {"available": False}))
+        new_card = self._build_battery_card(battery)
+        layout.insertWidget(index, new_card)
+        layout.removeWidget(old_card)
+        old_card.deleteLater()
+        self._battery_card = new_card
 
     def _update_home_specs_in_place(self) -> None:
         if not hasattr(self, "_specs_val_labels") or not self._specs_val_labels:
@@ -2159,7 +4476,12 @@ class WinTweaker(QMainWindow):
             11: self.tr("Iniciată", "Initialized"),
         }
         status_text = status_map.get(b.get("BatteryStatus"), str(b.get("BatteryStatus") or "n/a"))
-        wear_pct = max(0, 100 - (full / design * 100)) if design and full else None
+        health_pct = min(100.0, max(0.0, full / design * 100)) if design and full else None
+        wear_pct = 100.0 - health_pct if health_pct is not None else None
+        if health_pct is None:
+            health_text = "n/a"
+        else:
+            health_text = f"{health_pct:.1f}%"
         if wear_pct is None:
             wear_text = "n/a"
         elif wear_pct < 10:
@@ -2173,6 +4495,7 @@ class WinTweaker(QMainWindow):
             (self.tr("ID dispozitiv", "Device ID"), str(b.get("DeviceID") or "n/a")),
             (self.tr("Capacitate proiectată", "Design capacity"), f"{design} mWh" if design else "n/a"),
             (self.tr("Capacitate la încărcare completă", "Full-charge capacity"), f"{full} mWh" if full else "n/a"),
+            (self.tr("Viață baterie", "Battery health"), health_text),
             (self.tr("Uzură", "Wear"), wear_text),
             (self.tr("Nivel încărcare actual", "Current charge"), f"{charge_pct}%"),
             (self.tr("Tensiune proiectată", "Design voltage"), f"{voltage:.2f} V" if voltage else "n/a"),
@@ -2191,8 +4514,8 @@ class WinTweaker(QMainWindow):
             grid.addWidget(QLabel(value, objectName="specValue"), row, column + 1)
         card_layout.addLayout(grid)
         if wear_pct is not None:
-            wear_bar = QProgressBar(); wear_bar.setRange(0, 100); wear_bar.setValue(round(wear_pct)); wear_bar.setTextVisible(True)
-            wear_bar.setFormat(self.tr("Uzură bateriei: %p%", "Battery wear: %p%"))
+            wear_bar = QProgressBar(); wear_bar.setRange(0, 100); wear_bar.setValue(round(health_pct)); wear_bar.setTextVisible(True)
+            wear_bar.setFormat(self.tr("Viață baterie: %p%", "Battery health: %p%"))
             card_layout.addSpacing(12)
             card_layout.addWidget(wear_bar)
             if wear_pct >= 25:
@@ -2215,13 +4538,213 @@ class WinTweaker(QMainWindow):
             card_layout.addWidget(advice_label)
         return card
 
+    def refresh_temp_load(self) -> None:
+        if self.current_page != "Home":
+            return
+        card = getattr(self, "temp_load_card", None)
+        if card is None:
+            return
+        try:
+            import psutil
+
+            cpu = psutil.cpu_percent(interval=None)
+            ram = psutil.virtual_memory().percent
+            cpu_temp = None
+            try:
+                temps = psutil.sensors_temperatures()
+                for key in ("coretemp", "cpu_thermal", "acpitz", "k10temp"):
+                    if key in temps and temps[key]:
+                        cpu_temp = round(temps[key][0].current)
+                        break
+                if cpu_temp is None and temps:
+                    first = next(iter(temps.values()))
+                    if first:
+                        cpu_temp = round(first[0].current)
+            except Exception:
+                cpu_temp = None
+        except Exception:
+            return
+        temp_txt = self.tr(f"{cpu_temp}°C", f"{cpu_temp}°C") if cpu_temp is not None else self.tr("temp n/a", "temp n/a")
+        card.update_data(
+            big_stat=self.tr(f"CPU {cpu:.0f}%", f"CPU {cpu:.0f}%"),
+            stat_sub=self.tr(f"RAM {ram:.0f}%  •  {temp_txt}", f"RAM {ram:.0f}%  •  {temp_txt}"),
+            status_tag=self.tr("● Live", "● Live"),
+        )
+
+    def _build_disk_health_card(self) -> QFrame:
+        card = QFrame(objectName="glassCard")
+        card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        card_layout = QVBoxLayout(card)
+        header = QHBoxLayout()
+        title = QLabel(
+            self.tr("DISC — SĂNĂTATE & UZURĂ (SMART)", "DISK — HEALTH & WEAR (SMART)"),
+            objectName="cardTitle",
+        )
+        header.addWidget(title)
+        header.addStretch()
+        self._disk_refresh_btn = QPushButton(self.tr("Reîmprospătează", "Refresh"), objectName="headerBtn")
+        self._disk_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._disk_refresh_btn.clicked.connect(self.refresh_disk_health)
+        header.addWidget(self._disk_refresh_btn)
+        card_layout.addLayout(header)
+        self._disk_content = QVBoxLayout()
+        self._disk_content.setSpacing(10)
+        card_layout.addLayout(self._disk_content)
+        self._disk_content.addWidget(
+            QLabel(self.tr("Se verifică discurile...", "Checking disks..."), objectName="muted")
+        )
+        return card
+
+    def _clear_disk_content(self) -> None:
+        layout = getattr(self, "_disk_content", None)
+        if layout is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def refresh_disk_health(self) -> None:
+        if not hasattr(self, "_disk_content"):
+            return
+        self._clear_disk_content()
+        self._disk_content.addWidget(
+            QLabel(self.tr("Se verifică discurile...", "Checking disks..."), objectName="muted")
+        )
+
+        def on_done(result: object) -> None:
+            self._clear_disk_content()
+            if not isinstance(result, dict) or not result.get("available"):
+                message = self.tr(
+                    "Nu s-au putut citi datele SMART pentru discuri.",
+                    "Could not read SMART data for disks.",
+                )
+                if isinstance(result, dict) and result.get("message"):
+                    message = str(result["message"])
+                note = QLabel(message, objectName="muted")
+                note.setWordWrap(True)
+                self._disk_content.addWidget(note)
+                return
+            for disk in result.get("disks") or []:
+                self._disk_content.addWidget(self._build_disk_row(disk))
+
+        self.run_background_task(get_disk_health, on_done, silent=True)
+
+    def _build_disk_row(self, disk: dict) -> QFrame:
+        row = QFrame()
+        row.setStyleSheet(
+            "QFrame { background: rgba(148, 163, 184, 0.07);"
+            " border: 2px solid rgba(148, 163, 184, 0.22); border-radius: 10px; }"
+        )
+        layout = QVBoxLayout(row)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+
+        health = str(disk.get("health") or "Unknown").lower()
+        if health in {"healthy", "ok"}:
+            health_text = self.tr("Sănătos", "Healthy")
+            health_color = "#10b981"
+        elif health in {"warning", "unhealthy"}:
+            health_text = self.tr("Atenție", "Warning")
+            health_color = "#f59e0b"
+        else:
+            health_text = str(disk.get("health") or "N/A")
+            health_color = "#94a3b8"
+
+        top = QHBoxLayout()
+        name = QLabel(str(disk.get("name") or "Disk"), objectName="specValue")
+        name.setStyleSheet("font-weight: 700; font-size: 10.5pt;")
+        top.addWidget(name, 1)
+        badge = QLabel(f"● {health_text}")
+        badge.setStyleSheet(f"color: {health_color}; font-weight: 700; font-size: 9pt;")
+        top.addWidget(badge)
+        layout.addLayout(top)
+
+        meta_bits = []
+        if disk.get("media"):
+            meta_bits.append(str(disk["media"]))
+        if disk.get("bus"):
+            meta_bits.append(str(disk["bus"]))
+        if disk.get("size"):
+            meta_bits.append(self.tr(f"{disk['size']} GB", f"{disk['size']} GB"))
+        if meta_bits:
+            meta = QLabel(" • ".join(meta_bits), objectName="muted")
+            meta.setStyleSheet("font-size: 8.5pt;")
+            layout.addWidget(meta)
+
+        wear_raw = str(disk.get("wear") or "").strip()
+        wear_val = None
+        if wear_raw:
+            try:
+                parsed = float(wear_raw)
+            except ValueError:
+                parsed = None
+            if parsed is not None and 0.0 < parsed < 100.0:
+                wear_val = parsed
+        if wear_val is not None:
+            life = 100.0 - wear_val
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(round(life))
+            bar.setTextVisible(True)
+            bar.setFormat(
+                self.tr(
+                    "Viață {0}%  •  Uzură {1}%".format(int(round(life)), int(round(wear_val))),
+                    "{0}% life  •  {1}% wear".format(int(round(life)), int(round(wear_val))),
+                )
+            )
+            bar.setStyleSheet(
+                "QProgressBar { background: rgba(148,163,184,0.16); border:none;"
+                " border-radius:4px; height:14px; font-size:8pt; }"
+                "QProgressBar::chunk { border-radius:4px; background: qlineargradient("
+                "x1:0,y1:0,x2:1,y2:0, stop:0 #10b981, stop:0.6 #22d3ee, stop:1 #f59e0b); }"
+            )
+            layout.addWidget(bar)
+        else:
+            note = QLabel(
+                self.tr("Uzură: indisponibilă (SMART nu expune uzura)", "Wear: unavailable (SMART does not expose wear)"),
+                objectName="muted",
+            )
+            note.setStyleSheet("font-size: 8.5pt;")
+            layout.addWidget(note)
+
+        details = []
+        if wear_val is not None:
+            details.append(
+                self.tr(f"Sănătate {int(round(100.0 - wear_val))}%", f"Health {int(round(100.0 - wear_val))}%")
+            )
+        else:
+            details.append(self.tr(f"Sănătate: {health_text}", f"Health: {health_text}"))
+        if disk.get("temp"):
+            temp_txt = self.tr(f"Temp {disk['temp']}°C", f"Temp {disk['temp']}°C")
+            if disk.get("temp_max"):
+                temp_txt += self.tr(f" (max {disk['temp_max']}°C)", f" (max {disk['temp_max']}°C)")
+            details.append(temp_txt)
+        if disk.get("hours"):
+            details.append(self.tr(f"{disk['hours']} h pornit", f"{disk['hours']} h on"))
+        if disk.get("read_errors") or disk.get("write_errors"):
+            details.append(
+                self.tr(
+                    f"Erori R/W {disk.get('read_errors') or 0}/{disk.get('write_errors') or 0}",
+                    f"R/W errors {disk.get('read_errors') or 0}/{disk.get('write_errors') or 0}",
+                )
+            )
+        if details:
+            detail_lbl = QLabel(" • ".join(details), objectName="muted")
+            detail_lbl.setStyleSheet("font-size: 8.5pt;")
+            layout.addWidget(detail_lbl)
+        return row
+
     def page_optimization(self) -> QWidget:
         page, layout = self.page_shell(self.tr("Optimizare", "Optimization"), self.tr("Alege un profil și activează doar setările de care ai nevoie.", "Choose a profile and enable only the settings you need."))
         columns = QHBoxLayout()
         profiles = self.card(); profile_layout = QVBoxLayout(profiles)
+        profiles.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        profiles.setMinimumHeight(0)
         profile_layout.addWidget(QLabel(self.tr("PROFIL DE PERFORMANȚĂ", "PERFORMANCE PROFILE"), objectName="cardTitle"))
         names = {"low_end": ("PC cu resurse reduse", "Low-end PC"), "gaming": ("PC pentru jocuri", "Gaming PC"), "office": ("PC de birou", "Office PC"), "custom": ("Personalizat", "Custom")}
-        icons = {"low_end": "▸", "gaming": "▲", "office": "▣", "custom": "✦"}
+        icons = {"low_end": "🔋", "gaming": "🎮", "office": "💼", "custom": "🎛️"}
         self.opt_profile_buttons = {}
         for key in self.profile_data:
             btn_text = f"{icons.get(key, '✦')}  {self.tr(*names[key])}"
@@ -2239,21 +4762,37 @@ class WinTweaker(QMainWindow):
         revert_button = QPushButton("⟲  " + self.tr("Restaurează setările", "Revert optimizations"), objectName="softCardBtn")
         revert_button.clicked.connect(self.confirm_revert)
         profile_layout.addWidget(revert_button)
+        history_button = QPushButton(
+            "◷  " + self.tr("Jurnal optimizări", "Optimization history"),
+            objectName="softCardBtn",
+        )
+        history_button.clicked.connect(self.open_optimization_history)
+        profile_layout.addWidget(history_button)
         columns.addWidget(profiles, 1)
 
         actions = self.card(); actions_layout = QVBoxLayout(actions)
+        actions.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        actions.setMinimumHeight(0)
         actions_layout.addWidget(QLabel(self.tr("SETĂRI DISPONIBILE", "AVAILABLE SETTINGS"), objectName="cardTitle"))
         self.selected_label = QLabel(objectName="muted"); actions_layout.addWidget(self.selected_label)
         self.validation_label = QLabel(objectName="muted")
         self.validation_label.setWordWrap(True)
         actions_layout.addWidget(self.validation_label)
         scroll = SmoothScrollArea(); scroll.setWidgetResizable(True)
-        self.action_container = QWidget(objectName="actionContainer"); self.action_layout = QVBoxLayout(self.action_container); self.action_layout.setContentsMargins(0, 0, 0, 0)
+        self.action_container = QFrame(objectName="glassCard")
+        self.action_container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.action_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.action_layout = QVBoxLayout(self.action_container)
+        self.action_layout.setContentsMargins(14, 14, 14, 14)
+        self.action_layout.setSpacing(8)
         scroll.setWidget(self.action_container); actions_layout.addWidget(scroll, 1); columns.addWidget(actions, 2)
         layout.addLayout(columns, 1); self.select_profile(self.profile)
         return page
 
     def select_profile(self, name: str) -> None:
+        previous_profile = self.profile
+        if self._profile_transition_animations:
+            _stop_profile_card_animations(self._profile_transition_animations)
         self.profile = name
         self.settings.setValue("profile", self.profile)
         if hasattr(self, "opt_profile_buttons"):
@@ -2270,28 +4809,96 @@ class WinTweaker(QMainWindow):
         self.action_handlers.clear()
         self.validation_states.clear()
         actions = self.profile_data[name]["actions"]
-        visible = actions[:15] + [action for action in actions if action["id"] in {"telemetry", "prefetch", "nagle"}]
+        visible = []
+        seen_ids = set()
+        for action in actions:
+            if action["id"] not in seen_ids:
+                visible.append(action)
+                seen_ids.add(action["id"])
         saved_value = self.settings.value(f"selected/{name}", None)
         saved_ids = {item for item in str(saved_value).split(",") if item}
         has_saved = saved_value is not None and name == "custom"
+        all_ids = {a["id"] for a in visible}
+        if name == "custom" and has_saved and saved_ids >= all_ids:
+            has_saved = False
+            saved_ids = set()
         self._loading_settings = True
-        for index, action in enumerate(visible):
-            if self.lang == "EN":
-                action = {**action, "label": ACTION_LABELS_EN.get(action["id"], action["label"])}
-            check = QCheckBox(action["label"]); check.setChecked(name != "custom"); check.stateChanged.connect(self.update_selected)
-            self.action_checks[action["id"]] = check; self.action_layout.addWidget(check)
-            self.action_handlers[action["id"]] = action["handler"]
-            check.stateChanged.connect(self.mark_settings_changed)
-            check.setChecked(
-                action["id"] in saved_ids
-                if has_saved
-                else name != "custom"
+        groups: dict[str, list[dict]] = {}
+        for action in visible:
+            cat = ACTION_CATEGORIES.get(action["id"], "general")
+            groups.setdefault(cat, []).append(action)
+        ordered = [c for c in CATEGORY_ORDER if c in groups] + [
+            c for c in groups if c not in CATEGORY_ORDER
+        ]
+        group_cards: list[QWidget] = []
+        for cat in ordered:
+            group_card = QFrame(objectName="glassCard")
+            group_card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            group_cards.append(group_card)
+            group_layout = QVBoxLayout(group_card)
+            group_layout.setContentsMargins(14, 12, 14, 14)
+            group_layout.setSpacing(8)
+            header = QLabel(
+                "▸ " + self.tr(*CATEGORY_LABELS.get(cat, ("General", "General"))),
+                objectName="cardTitle",
             )
+            header.setStyleSheet(
+                "font-size: 10pt; font-weight: 700;"
+                + (" color: #ffffff;" if self.dark_mode else " color: #0f172a;")
+            )
+            group_layout.addWidget(header)
+            for action in groups[cat]:
+                if self.lang == "EN":
+                    action = {**action, "label": ACTION_LABELS_EN.get(action["id"], action["label"])}
+                checked = (
+                    action["id"] in saved_ids
+                    if has_saved
+                    else name != "custom"
+                )
+                impact = ACTION_IMPACT.get(action["id"])
+                row = QWidget(objectName="actionRow")
+                row.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+                if self.dark_mode:
+                    row.setStyleSheet(
+                        "QWidget#actionRow { background: rgba(255, 255, 255, 0.04);"
+                        " border: 2px solid rgba(255, 255, 255, 0.12); border-radius: 8px; }"
+                    )
+                else:
+                    row.setStyleSheet(
+                        "QWidget#actionRow { background: rgba(15, 23, 42, 0.04);"
+                        " border: 2px solid rgba(15, 23, 42, 0.12); border-radius: 8px; }"
+                    )
+                row_l = QHBoxLayout(row)
+                row_l.setContentsMargins(12, 6, 12, 6)
+                row_l.setSpacing(10)
+                name_lbl = QLabel(action["label"], objectName="actionName")
+                name_lbl.setWordWrap(True)
+                name_lbl.setStyleSheet(
+                    "font-weight: 600;"
+                    + (" color: #ffffff;" if self.dark_mode else " color: #0f172a;")
+                )
+                row_l.addWidget(name_lbl, 1)
+                if impact:
+                    badge = QLabel(self.tr(*IMPACT_SHORT[impact]), objectName="impactBadge")
+                    badge.setStyleSheet(
+                        f"color: {IMPACT_COLORS[impact]}; font-size: 8pt; font-weight: 600;"
+                    )
+                    row_l.addWidget(badge, 0)
+                switch = QSwitch()
+                switch.setChecked(checked)
+                row_l.addWidget(switch, 0)
+                self.action_checks[action["id"]] = switch
+                group_layout.addWidget(row)
+                self.action_handlers[action["id"]] = action["handler"]
+                switch.toggled.connect(self.mark_settings_changed)
+            self.action_layout.addWidget(group_card)
         self.action_layout.addStretch(); self.update_selected()
         self._loading_settings = False
         self.validate_selected_actions()
         if not getattr(self, "_building_page", False) and hasattr(self, "apply_button"):
             self.apply_button.setVisible(True)
+        if previous_profile != name and not getattr(self, "_building_page", False):
+            self._profile_transition_animations = _animate_profile_cards(group_cards)
 
     def mark_settings_changed(self, _state: int = 0) -> None:
         if not self._loading_settings and hasattr(self, "apply_button"):
@@ -2314,23 +4921,109 @@ class WinTweaker(QMainWindow):
     def validate_selected_actions(self) -> None:
         if not hasattr(self, "validation_label"):
             return
-        self.validation_states = {
-            action_id: get_optimization_state(action_id, self.action_handlers.get(action_id))
-            for action_id, check in self.action_checks.items()
-            if check.isChecked()
-        }
-        already = sum(state == "already_applied" for state in self.validation_states.values())
-        pending = sum(state == "can_apply" for state in self.validation_states.values())
-        unknown = sum(state == "unknown" for state in self.validation_states.values())
-        if not self.validation_states:
+        self._optimization_validation_generation += 1
+        self._optimization_validation_timer.stop()
+        self.validation_states.clear()
+        if not any(check.isChecked() for check in self.action_checks.values()):
             self.validation_label.clear()
             return
         self.validation_label.setText(
-            self.tr(
-                f"Stare verificată: {already} deja active, {pending} pregătite pentru aplicare, {unknown} vor fi verificate la aplicare.",
-                f"Checked now: {already} already active, {pending} ready to apply, {unknown} checked when applying.",
-            )
+            self.tr("Se verifică starea setărilor...", "Checking settings...")
         )
+        self._optimization_validation_timer.start()
+
+    def _run_scheduled_optimization_validation(self) -> None:
+        if self._optimization_validation_running:
+            return
+        generation = self._optimization_validation_generation
+        selected = {
+            action_id: self.action_handlers.get(action_id)
+            for action_id, check in self.action_checks.items()
+            if check.isChecked()
+        }
+        if not selected:
+            self.validation_states.clear()
+            self.validation_label.clear()
+            return
+
+        self._optimization_validation_running = True
+
+        def task() -> dict[str, str]:
+            return {
+                action_id: get_optimization_state(action_id, handler)
+                for action_id, handler in selected.items()
+            }
+
+        def finish_task() -> None:
+            self._optimization_validation_running = False
+            if (
+                generation != self._optimization_validation_generation
+                and any(check.isChecked() for check in self.action_checks.values())
+                and not self._optimization_validation_timer.isActive()
+            ):
+                self._optimization_validation_timer.start()
+
+        def on_finished(result: object) -> None:
+            finish_task()
+            if generation != self._optimization_validation_generation:
+                return
+            if not isinstance(result, dict):
+                message = self.tr(
+                    "Nu s-a putut verifica starea setărilor.",
+                    "Could not verify optimization settings.",
+                )
+                self.validation_label.setText(message)
+                self.statusBar().showMessage(message, 8000)
+                return
+
+            states: dict[str, str] = {}
+            for action_id, state in result.items():
+                if not isinstance(action_id, str) or not isinstance(state, str):
+                    message = self.tr(
+                        "Răspuns invalid la verificarea setărilor.",
+                        "Invalid optimization status response.",
+                    )
+                    self.validation_label.setText(message)
+                    self.statusBar().showMessage(message, 8000)
+                    return
+                states[action_id] = state
+
+            self.validation_states = states
+            already = sum(state == "already_applied" for state in states.values())
+            pending = sum(state == "can_apply" for state in states.values())
+            unknown = sum(state == "unknown" for state in states.values())
+            self.validation_label.setText(
+                self.tr(
+                    f"Stare verificată: {already} deja active, {pending} pregătite pentru aplicare, {unknown} vor fi verificate la aplicare.",
+                    f"Checked now: {already} already active, {pending} ready to apply, {unknown} checked when applying.",
+                )
+            )
+
+        def on_failed(error: str) -> None:
+            finish_task()
+            if generation != self._optimization_validation_generation:
+                return
+            message = self.tr(
+                f"Verificarea setărilor a eșuat: {error}",
+                f"Settings check failed: {error}",
+            )
+            self.validation_label.setText(message)
+            self.statusBar().showMessage(message, 10000)
+
+        started = self.run_background_task(
+            task,
+            on_finished,
+            silent=True,
+            on_failed=on_failed,
+        )
+        if not started:
+            finish_task()
+            message = self.tr(
+                "Nu s-a putut porni verificarea setărilor.",
+                "Could not start settings validation.",
+            )
+            self.validation_label.setText(message)
+            self.statusBar().showMessage(message, 8000)
 
     def start_menu_entries(self) -> list[Path]:
         roots = []
@@ -2513,7 +5206,7 @@ class WinTweaker(QMainWindow):
             self.winget_loading_label.deleteLater()
             self.winget_loading_label = None
 
-        end_index = min(self._winget_cards_next_index + 12, len(WINGET_CATALOG))
+        end_index = min(self._winget_cards_next_index + 6, len(WINGET_CATALOG))
         for index in range(self._winget_cards_next_index, end_index):
             pkg = WINGET_CATALOG[index]
             card = QFrame(objectName="taskItemRow")
@@ -2582,18 +5275,27 @@ class WinTweaker(QMainWindow):
 
     def style_category_pill(self, button: QPushButton, active: bool = False) -> None:
         if active:
+            bg = (
+                "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2b87db, stop:1 #1b63a8)"
+                if self.dark_mode
+                else "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #cbd2dc, stop:1 #e2e8f0)"
+            )
+            fg = "#ffffff" if self.dark_mode else "#1e293b"
+            border = "rgba(125,211,252,0.48)" if self.dark_mode else "#94a3b8"
             button.setStyleSheet(
-                "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0f1217, stop:1 #1c2027); "
-                "color: #ffffff; border: 1px solid rgba(255,255,255,0.25); border-radius: 12px; padding: 4px 14px; font-weight: 700; font-size: 8.5pt; }"
+                f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {border}; "
+                "border-radius: 12px; padding: 4px 14px; font-weight: 700; font-size: 8.5pt; }"
             )
         else:
             is_dark = self.dark_mode
             bg = "rgba(255, 255, 255, 0.06)" if is_dark else "#cbd2dc"
             fg = "#cbd5e1" if is_dark else "#0f172a"
             border = "rgba(255, 255, 255, 0.10)" if is_dark else "#94a3b8"
+            hover_bg = "rgba(255, 255, 255, 0.12)" if is_dark else "#b8c2d0"
+            hover_fg = "#ffffff" if is_dark else "#0f172a"
             button.setStyleSheet(
                 f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {border}; border-radius: 12px; padding: 4px 14px; font-weight: 600; font-size: 8.5pt; }} "
-                "QPushButton:hover { background: rgba(255, 255, 255, 0.12) if is_dark else '#0f172a'; color: '#ffffff'; border-color: '#94a3b8'; }"
+                f"QPushButton:hover {{ background: {hover_bg}; color: {hover_fg}; border-color: #94a3b8; }}"
             )
 
     def filter_winget_category(self, cat_id: str) -> None:
@@ -3149,7 +5851,7 @@ class WinTweaker(QMainWindow):
         card_layout.setContentsMargins(18, 16, 18, 16)
         card_layout.setSpacing(10)
 
-        # Header row: Title + Search bar + Count badge
+        # Header row: Title + responsive search + count badge
         header_row = QHBoxLayout()
         header_row.setSpacing(12)
 
@@ -3157,23 +5859,27 @@ class WinTweaker(QMainWindow):
         sec_title.setObjectName("cardTitle")
         header_row.addWidget(sec_title)
 
-        header_row.addStretch()
-
         self.installed_apps_search = QLineEdit()
-        self.installed_apps_search.setPlaceholderText("🔍  " + self.tr("Caută program instalat...", "Search installed app..."))
-        self.installed_apps_search.setFixedWidth(240)
-        self.installed_apps_search.setFixedHeight(30)
+        self.installed_apps_search.setPlaceholderText("🔍  " + self.tr("Caută aplicație...", "Search apps..."))
+        self.installed_apps_search.setMinimumWidth(180)
+        self.installed_apps_search.setMaximumWidth(320)
+        self.installed_apps_search.setMinimumHeight(40)
         self.installed_apps_search.textChanged.connect(self.on_installed_app_search)
-        header_row.addWidget(self.installed_apps_search)
+        header_row.addWidget(self.installed_apps_search, 1)
 
-        self.installed_apps_count_lbl = QLabel(objectName="actionPillBtn")
+        self.installed_apps_count_lbl = QLabel(objectName="appCountBadge")
+        self.installed_apps_count_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.installed_apps_count_lbl.setMaximumHeight(32)
         header_row.addWidget(self.installed_apps_count_lbl)
 
         card_layout.addLayout(header_row)
 
         # Installed programs list
-        self.installed_apps_widget = QListWidget()
-        self.installed_apps_widget.setAlternatingRowColors(True)
+        self.installed_apps_widget = SmoothListWidget()
+        self.installed_apps_widget.setObjectName("appsList")
+        self.installed_apps_widget.setIconSize(QSize(20, 20))
+        self.installed_apps_widget.setAlternatingRowColors(False)
+        self.installed_apps_widget.setSpacing(6)
         self.installed_apps_widget.setMinimumHeight(320)
         self.installed_apps_widget.itemSelectionChanged.connect(self.on_installed_app_selected)
         self.installed_apps_widget.itemDoubleClicked.connect(lambda _it: self.trigger_uninstall_selected())
@@ -3246,23 +5952,68 @@ class WinTweaker(QMainWindow):
         if not hasattr(self, "installed_apps_widget") or self.installed_apps_widget is None:
             return
 
-        self.installed_programs_list = [
-            {
-                "name": app.name,
-                "publisher": app.publisher,
-                "version": app.version,
-                "uninstall_cmd": app.uninstall_command,
-                "product_code": app.product_code,
-            }
-            for app in get_installed_applications()
-        ]
-        self.populate_installed_programs_list()
+        if self._apps_refresh_running:
+            return
+
+        self._apps_refresh_running = True
+        self.installed_apps_count_lbl.setText(self.tr("Se încarcă...", "Loading..."))
+
+        def fetch_applications() -> list[dict[str, str | None]]:
+            return [
+                {
+                    "name": app.name,
+                    "publisher": app.publisher,
+                    "version": app.version,
+                    "uninstall_cmd": app.uninstall_command,
+                    "product_code": app.product_code,
+                    "icon_path": app.icon_path,
+                }
+                for app in get_installed_applications()
+            ]
+
+        def on_done(result: object) -> None:
+            self._apps_refresh_running = False
+            if "Apps" not in self._page_cache:
+                return
+            if not isinstance(result, list):
+                self.installed_apps_count_lbl.setText(
+                    self.tr("Eroare la încărcare", "Load failed")
+                )
+                self.statusBar().showMessage(
+                    self.tr("Lista aplicațiilor instalate nu a putut fi încărcată.", "The installed app list could not be loaded."),
+                    8000,
+                )
+                return
+            self.installed_programs_list = result
+            self.populate_installed_programs_list()
+
+        def on_failed(_error: str) -> None:
+            self._apps_refresh_running = False
+            if "Apps" in self._page_cache and self.installed_apps_count_lbl is not None:
+                self.installed_apps_count_lbl.setText(
+                    self.tr("Eroare la încărcare", "Load failed")
+                )
+
+        started = self.run_background_task(
+            fetch_applications,
+            on_done,
+            silent=True,
+            on_failed=on_failed,
+        )
+        if not started:
+            self._apps_refresh_running = False
+            self.installed_apps_count_lbl.setText(
+                self.tr("Eroare la încărcare", "Load failed")
+            )
 
     def populate_installed_programs_list(self) -> None:
         if not hasattr(self, "installed_apps_widget") or self.installed_apps_widget is None:
             return
 
         self.installed_apps_widget.clear()
+        self._installed_app_icon_generation += 1
+        generation = self._installed_app_icon_generation
+        self._installed_app_icon_queue = []
         query = (self.installed_apps_search.text() if self.installed_apps_search else "").strip().lower()
 
         visible_count = 0
@@ -3278,12 +6029,25 @@ class WinTweaker(QMainWindow):
             visible_count += 1
             ver_tag = f" v{version}" if version else ""
             pub_tag = f"  —  {publisher}" if publisher else "  —  Aplicație Windows"
-            item_text = f"📦  {name}{ver_tag}{pub_tag}"
+            item_text = f"{name}{ver_tag}{pub_tag}"
 
             item = QListWidgetItem(item_text)
+            icon_path = prog.get("icon_path")
+            if icon_path:
+                self._installed_app_icon_queue.append((item, str(icon_path)))
+            item.setIcon(
+                self._installed_app_icon_provider.icon(QFileIconProvider.IconType.File)
+            )
             item.setToolTip(f"{name}\nComandă dezinstalare: {prog.get('uninstall_cmd')}")
             item.setData(Qt.ItemDataRole.UserRole, prog)
             self.installed_apps_widget.addItem(item)
+
+        if self._installed_app_icon_queue:
+            QTimer.singleShot(
+                0,
+                lambda current_generation=generation:
+                    self._load_installed_app_icon_batch(current_generation),
+            )
 
         if hasattr(self, "installed_apps_count_lbl") and self.installed_apps_count_lbl:
             self.installed_apps_count_lbl.setText(
@@ -3293,6 +6057,56 @@ class WinTweaker(QMainWindow):
         if hasattr(self, "uninstall_btn") and self.uninstall_btn:
             self.uninstall_btn.setEnabled(False)
             self.uninstall_btn.setText("🗑️ " + self.tr("Dezinstalează programul selectat", "Uninstall selected app"))
+
+    def _load_installed_app_icon_batch(self, generation: int) -> None:
+        if generation != self._installed_app_icon_generation:
+            return
+        widget = self.installed_apps_widget
+        if widget is None:
+            return
+
+        batch = self._installed_app_icon_queue[:8]
+        del self._installed_app_icon_queue[:8]
+        for item, icon_location in batch:
+            if item.listWidget() is not widget:
+                continue
+            icon_path = self._installed_app_icon_path(icon_location)
+            if not icon_path or not os.path.isfile(icon_path):
+                continue
+            cache_key = os.path.normcase(os.path.abspath(icon_path))
+            icon = self._installed_app_icon_cache.get(cache_key)
+            if icon is None:
+                if Path(icon_path).suffix.casefold() in {
+                    ".ico",
+                    ".png",
+                    ".jpg",
+                    ".jpeg",
+                    ".bmp",
+                }:
+                    icon = QIcon(icon_path)
+                else:
+                    icon = self._installed_app_icon_provider.icon(QFileInfo(icon_path))
+                if icon.isNull():
+                    continue
+                self._installed_app_icon_cache[cache_key] = icon
+            item.setIcon(icon)
+
+        if self._installed_app_icon_queue:
+            QTimer.singleShot(
+                0,
+                lambda current_generation=generation:
+                    self._load_installed_app_icon_batch(current_generation),
+            )
+
+    @staticmethod
+    def _installed_app_icon_path(icon_location: str) -> str:
+        value = icon_location.strip()
+        if value.startswith('"'):
+            closing_quote = value.find('"', 1)
+            path = value[1:closing_quote] if closing_quote > 0 else value.strip('"')
+        else:
+            path = value.rsplit(",", 1)[0].strip() if "," in value else value
+        return os.path.expanduser(os.path.expandvars(path))
 
     def on_installed_app_search(self, _text: str) -> None:
         self.populate_installed_programs_list()
@@ -3851,6 +6665,140 @@ class WinTweaker(QMainWindow):
         self.memory_progress.setValue(round(max(0, min(1, ratio)) * 100))
         self.memory_label.setText(self.tr(f"RAM folosită: {used / 1024 ** 3:.1f} GB din {total / 1024 ** 3:.1f} GB", f"RAM used: {used / 1024 ** 3:.1f} GB of {total / 1024 ** 3:.1f} GB"))
 
+    def run_latency_benchmark(self) -> None:
+        if getattr(self, "_latency_benchmark_running", False):
+            return
+        self._latency_benchmark_running = True
+        self.latency_progress.setValue(0)
+        if hasattr(self, "latency_countdown_timer"):
+            self.latency_countdown_timer.stop()
+        self.latency_countdown_timer = QTimer(self)
+        self.latency_countdown_timer.setInterval(100)
+        self.latency_elapsed = 0.0
+
+        def advance_progress():
+            self.latency_elapsed += 0.1
+            progress = min(100, int((self.latency_elapsed / 5.0) * 100))
+            self.latency_progress.setValue(progress)
+            remaining = max(0, 5 - int(self.latency_elapsed))
+            self.latency_card.update_data(
+                status_tag=self.tr(
+                    f"● Test în curs — {remaining}s",
+                    f"● Test running — {remaining}s",
+                )
+            )
+            if progress >= 100:
+                self.latency_countdown_timer.stop()
+
+        self.latency_countdown_timer.timeout.connect(advance_progress)
+        self.latency_countdown_timer.start()
+        if hasattr(self, "latency_card"):
+            self.latency_card.update_data(
+                big_stat="0",
+                stat_sub=self.tr("Testare CPU • RAM • Disk...", "Testing CPU • RAM • Disk..."),
+                status_tag=self.tr("● Test în curs — 5 secunde", "● Test running — 5 seconds"),
+            )
+        self.statusBar().showMessage(self.tr("Rulez testul rapid de 5 secunde...", "Running the 5-second quick test..."), 5000)
+
+        def finished(result):
+            self._latency_benchmark_running = False
+            if not isinstance(result, dict) or result.get("error"):
+                self.latency_card.update_data(
+                    big_stat="—",
+                    stat_sub=self.tr("Test indisponibil", "Test unavailable"),
+                    status_tag=self.tr("● Eroare", "● Error"),
+                )
+                self.statusBar().showMessage(str(result.get("error") if isinstance(result, dict) else result), 8000)
+                return
+            self._display_latency_result(result)
+
+        def failed(error):
+            self._latency_benchmark_running = False
+            self.statusBar().showMessage(self.tr(f"Testul a eșuat: {error}", f"Test failed: {error}"), 8000)
+
+        self.run_background_task(run_latency_benchmark, finished, silent=True, on_failed=failed)
+
+    def _display_latency_result(self, result: dict) -> None:
+        if hasattr(self, "latency_countdown_timer"):
+            self.latency_countdown_timer.stop()
+        self.latency_progress.setValue(100)
+        self.latency_cpu_label.setText(f"CPU  {result['cpu_usage']:.1f}%")
+        self.latency_ram_label.setText(f"RAM  {result['ram_used_percent']:.1f}%")
+        self.latency_disk_label.setText(
+            f"R {result['disk_read_mb_s']:.1f}  •  W {result['disk_write_mb_s']:.1f} MB/s"
+        )
+
+        if self._latency_before is None:
+            self._latency_before = result
+            phase_before = self.tr("Înainte", "Before")
+            status = self.tr("● Înainte salvat — rulează După", "● Before saved — run After")
+            action_hint = self.tr("Testează după ➔", "Test after ➔")
+        else:
+            self._latency_after = result
+            phase_before = self.tr("Comparație După / Înainte", "After / Before comparison")
+            status = self.tr("● După salvat", "● After saved")
+            action_hint = self.tr("Testează din nou ➔", "Test again ➔")
+
+        score = int(result["score"])
+        cpu_usage = result["cpu_usage"]
+        ram_used = result["ram_used_percent"]
+        read_mb = result["disk_read_mb_s"]
+        write_mb = result["disk_write_mb_s"]
+
+        sub = (
+            f"{phase_before} • "
+            f"{self.tr('CPU', 'CPU')} {cpu_usage}% • "
+            f"{self.tr('RAM', 'RAM')} {ram_used}% • "
+            f"R {read_mb:.1f} MB/s • W {write_mb:.1f} MB/s"
+        )
+
+        if self._latency_after is not None:
+            before = self._latency_before
+            after = self._latency_after
+            score_delta = int(after["score"] - before["score"])
+            read_delta = after["disk_read_mb_s"] - before["disk_read_mb_s"]
+            write_delta = after["disk_write_mb_s"] - before["disk_write_mb_s"]
+            ram_delta = after["ram_used_percent"] - before["ram_used_percent"]
+            sub = (
+                f"{self.tr('Scor', 'Score')} {score_delta:+d} • "
+                f"{self.tr('RAM', 'RAM')} {ram_delta:+.1f} pp • "
+                f"R {read_delta:+.1f} MB/s • W {write_delta:+.1f} MB/s"
+            )
+            score = int(after["score"])
+            status = self.tr("● Comparație finalizată", "● Comparison complete")
+
+        self.latency_card.update_data(
+            big_stat="0",
+            stat_sub=sub,
+            status_tag=status,
+        )
+        if hasattr(self, "latency_score_timer"):
+            self.latency_score_timer.stop()
+        self.latency_score_timer = QTimer(self)
+        self.latency_score_timer.setInterval(18)
+        self.latency_score_value = 0
+        self.latency_target_score = score
+
+        def animate_score():
+            remaining = self.latency_target_score - self.latency_score_value
+            if remaining <= 0:
+                self.latency_score_timer.stop()
+                self.latency_card.update_data(big_stat=str(self.latency_target_score))
+                return
+            step = max(1, min(12, remaining // 8 + 1))
+            self.latency_score_value = min(self.latency_target_score, self.latency_score_value + step)
+            self.latency_card.update_data(big_stat=str(self.latency_score_value))
+
+        self.latency_score_timer.timeout.connect(animate_score)
+        self.latency_score_timer.start()
+        self.statusBar().showMessage(
+            self.tr(
+                f"Test încheiat: scor {score}, CPU {cpu_usage}%, RAM {ram_used}%, citire {read_mb:.1f} MB/s, scriere {write_mb:.1f} MB/s.",
+                f"Test complete: score {score}, CPU {cpu_usage}%, RAM {ram_used}%, read {read_mb:.1f} MB/s, write {write_mb:.1f} MB/s.",
+            ),
+            10000,
+        )
+
     def clean_ram(self) -> None:
         result = flush_ram()
         self.statusBar().showMessage(result, 6000)
@@ -3866,6 +6814,56 @@ class WinTweaker(QMainWindow):
                 status_tag=self.tr("● RAM Optimizat", "● RAM Optimized"),
             )
 
+    def confirm_spectre_meltdown(self) -> bool:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.tr("Avertisment de securitate", "Security warning"))
+        dialog.setWindowIcon(self.windowIcon())
+        dialog.setModal(True)
+        dialog.setMinimumWidth(520)
+        dialog.setStyleSheet(self.styleSheet())
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(14)
+
+        title = QLabel(self.tr("Dezactivezi protecțiile Spectre & Meltdown?", "Disable Spectre & Meltdown protections?"))
+        title.setStyleSheet("font-size: 15pt; font-weight: 800;")
+        layout.addWidget(title)
+
+        warning = QLabel(
+            self.tr(
+                "Această setare dezactivează mitigările de execuție speculativă ale procesorului în Windows.\n\n"
+                "Riscuri: sistemul poate deveni mai vulnerabil la atacuri locale și vărsări de date.\n"
+                "Beneficiu posibil: 5–15% performanță suplimentară pe unele procesoare Intel/AMD mai vechi.\n\n"
+                "Necesită repornire. Aplică această modificare doar dacă înțelegi riscul.",
+                "This setting disables Windows CPU speculative-execution mitigations.\n\n"
+                "Risks: the system may become more vulnerable to local attacks and data leaks.\n"
+                "Possible benefit: 5–15% more performance on some older Intel/AMD CPUs.\n\n"
+                "A restart is required. Apply only if you understand the risk.",
+            )
+        )
+        warning.setWordWrap(True)
+        warning.setStyleSheet("color: #f59e0b; font-size: 10pt;")
+        layout.addWidget(warning)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = QPushButton(self.tr("Anulează", "Cancel"), objectName="softCardBtn")
+        accept = QPushButton(self.tr("Accept riscul și aplică", "Accept risk and apply"), objectName="primary")
+        cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        accept.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel.clicked.connect(dialog.reject)
+        accept.clicked.connect(dialog.accept)
+        buttons.addWidget(cancel)
+        buttons.addWidget(accept)
+        layout.addLayout(buttons)
+
+        dialog.adjustSize()
+        dialog.move(self.geometry().center() - dialog.rect().center())
+        confirmed = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        return confirmed
+
     def run_selected(self) -> None:
         if self.running:
             return
@@ -3873,8 +6871,27 @@ class WinTweaker(QMainWindow):
         if not selected:
             self.statusBar().showMessage(self.tr("Selectează cel puțin o setare.", "Select at least one setting."), 5000)
             return
+        if "spectre_meltdown" in selected and not self.confirm_spectre_meltdown():
+            check = self.action_checks.get("spectre_meltdown")
+            if check is not None:
+                check.setChecked(False)
+            self.statusBar().showMessage(self.tr("Spectre/Meltdown nu a fost modificat.", "Spectre/Meltdown setting was not changed."), 5000)
+            selected.remove("spectre_meltdown")
+            if not selected:
+                return
         self.current_run_selected = selected
+        self.current_run_profile = self.profile
         self.running = True
+
+        self._update_optimization_notification(
+            self.tr("Se aplică tweak-urile", "Applying tweaks"),
+            self.tr(
+                f"Se procesează {len(selected)} setări selectate...",
+                f"Processing {len(selected)} selected settings...",
+            ),
+            0,
+            len(selected),
+        )
 
         if hasattr(self, "opt_apply_button") and self.opt_apply_button:
             self.opt_apply_button.setText("⏳ " + self.tr("Se aplică optimizările...", "Applying optimizations..."))
@@ -3899,12 +6916,33 @@ class WinTweaker(QMainWindow):
     @Slot(int, int, str, str)
     def on_progress(self, done: int, total: int, action: str, result: str) -> None:
         self.statusBar().showMessage(f"[{done}/{total}] {action}: {result}", 5000)
+        self._update_optimization_notification(
+            self.tr(
+                f"Se aplică tweak-urile · {done}/{total}",
+                f"Applying tweaks · {done}/{total}",
+            ),
+            f"{action}\n{result}",
+            done,
+            total,
+        )
         if hasattr(self, "opt_apply_button") and self.opt_apply_button:
             self.opt_apply_button.setText(f"⏳ [{done}/{total}]...")
 
-    @Slot(list)
-    def on_finished(self, _results: list[str]) -> None:
-        self.settings.setValue(f"applied/{self.profile}", ",".join(getattr(self, "current_run_selected", [])))
+    @Slot(object)
+    def on_finished(self, run: OptimizationRun) -> None:
+        self._update_optimization_notification(
+            self.tr("Aplicarea s-a încheiat", "Tweaks finished"),
+            self.tr(
+                f"{len(run.results)} setări au fost procesate. Verifică rezultatele în jurnal.",
+                f"{len(run.results)} settings were processed. Review the results in history.",
+            ),
+            1,
+            1,
+            state="success",
+        )
+        profile = run.profile
+        selected = run.action_ids
+        self.settings.setValue(f"applied/{profile}", ",".join(selected))
         self.settings.sync()
         if hasattr(self, "apply_button") and self.apply_button:
             self.apply_button.setVisible(False)
@@ -3914,13 +6952,362 @@ class WinTweaker(QMainWindow):
         if hasattr(self, "opt_apply_button") and self.opt_apply_button:
             self.opt_apply_button.setText("✓ " + self.tr("Optimizări aplicate cu succes!", "Optimizations applied successfully!"))
             self.opt_apply_button.setStyleSheet(
-                "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #059669, stop:1 #10b981); "
-                "color: #ffffff; border: 1px solid rgba(255,255,255,0.3); border-radius: 10px; font-weight: 700; padding: 8px 14px; }"
+                "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2b87db, stop:1 #1b63a8); "
+                "color: #ffffff; border: 1px solid rgba(125,211,252,0.48); border-radius: 10px; font-weight: 700; padding: 8px 14px; }"
             )
             QTimer.singleShot(3500, self._reset_apply_button)
 
         self.statusBar().showMessage(self.tr("Optimizarea s-a terminat cu succes.", "Optimization finished successfully."), 8000)
+        self._record_optimization_history(
+            profile,
+            selected,
+            run.results,
+            {
+                "before": run.before,
+                "after": run.after,
+                "revertible_action_ids": run.revertible_action_ids,
+                "non_revertible_action_ids": run.non_revertible_action_ids,
+            },
+        )
         self.validate_selected_actions()
+
+    def _record_optimization_history(
+        self,
+        profile: str,
+        action_ids: list[str],
+        results: list[str],
+        undo: dict[str, Any] | None = None,
+    ) -> None:
+        entry = {
+            "id": uuid.uuid4().hex,
+            "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "profile": profile,
+            "action_ids": action_ids,
+            "results": results,
+        }
+        if undo is not None:
+            entry["undo"] = undo
+        try:
+            history = append_optimization_history(
+                self.settings.value("optimization_history", "[]"),
+                entry,
+            )
+        except (TypeError, ValueError) as exc:
+            self.statusBar().showMessage(
+                self.tr(
+                    f"Jurnalul optimizărilor nu a putut fi actualizat: {exc}",
+                    f"Could not update optimization history: {exc}",
+                ),
+                10000,
+            )
+            return
+
+        self.settings.setValue("optimization_history", history)
+        self.settings.sync()
+        if self.settings.status() != QSettings.Status.NoError:
+            self.statusBar().showMessage(
+                self.tr(
+                    "Jurnalul optimizărilor nu a putut fi salvat în setările aplicației.",
+                    "Could not save optimization history to application settings.",
+                ),
+                10000,
+            )
+
+    def open_optimization_history(self) -> None:
+        try:
+            history = load_optimization_history(
+                self.settings.value("optimization_history", "[]")
+            )
+        except ValueError as exc:
+            self.statusBar().showMessage(
+                self.tr(
+                    f"Jurnalul optimizărilor nu poate fi citit: {exc}",
+                    f"Could not read optimization history: {exc}",
+                ),
+                10000,
+            )
+            history = []
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.tr("Jurnal optimizări", "Optimization history"))
+        dialog.setWindowIcon(self.windowIcon())
+        dialog.resize(680, 560)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+        intro = QLabel(
+            self.tr(
+                "Ultimele 50 de aplicări sunt salvate local, împreună cu profilul, ora și setările selectate.",
+                "The latest 50 runs are stored locally with their profile, time, and selected settings.",
+            ),
+            objectName="muted",
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        scroll = SmoothScrollArea()
+        scroll.setWidgetResizable(True)
+        history_content = QWidget()
+        history_layout = QVBoxLayout(history_content)
+        history_layout.setContentsMargins(2, 2, 2, 2)
+        history_layout.setSpacing(8)
+        if not history:
+            empty = QLabel(
+                self.tr(
+                    "Încă nu există aplicări de optimizări înregistrate.",
+                    "No optimization runs have been recorded yet.",
+                ),
+                objectName="muted",
+            )
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            history_layout.addWidget(empty)
+        else:
+            profile_names = {
+                "low_end": ("PC cu resurse reduse", "Low-end PC"),
+                "gaming": ("PC pentru jocuri", "Gaming PC"),
+                "office": ("PC de birou", "Office PC"),
+                "custom": ("Personalizat", "Custom"),
+            }
+            for entry in reversed(history):
+                run_card = QFrame(objectName="glassCard")
+                run_layout = QVBoxLayout(run_card)
+                run_layout.setContentsMargins(14, 12, 14, 12)
+                run_layout.setSpacing(6)
+
+                profile = entry["profile"]
+                profile_label = self.tr(
+                    *profile_names.get(profile, (profile, profile))
+                )
+                try:
+                    timestamp = datetime.fromisoformat(
+                        entry["timestamp"]
+                    ).astimezone().strftime("%d.%m.%Y  %H:%M")
+                except ValueError:
+                    timestamp = entry["timestamp"]
+                title = QLabel(
+                    f"{profile_label}  •  {timestamp}",
+                    objectName="cardTitle",
+                )
+                run_layout.addWidget(title)
+
+                action_names = self._drift_action_names(entry["action_ids"])
+                summary = QLabel(
+                    self.tr(
+                        f"{len(action_names)} setări aplicate",
+                        f"{len(action_names)} settings applied",
+                    ),
+                    objectName="muted",
+                )
+                run_layout.addWidget(summary)
+                details = QLabel(
+                    "\n".join(
+                        f"• {result}"
+                        for result in entry["results"]
+                    )
+                    or "\n".join(f"• {name}" for name in action_names)
+                )
+                details.setWordWrap(True)
+                details.setVisible(False)
+                run_layout.addWidget(details)
+
+                details_button = QPushButton(
+                    self.tr("Vezi setările", "Show settings"),
+                    objectName="headerBtn",
+                )
+                details_button.setCursor(Qt.CursorShape.PointingHandCursor)
+                details_button.clicked.connect(
+                    lambda _checked=False, label=details, button=details_button:
+                    self._toggle_history_details(label, button)
+                )
+                run_layout.addWidget(details_button, alignment=Qt.AlignmentFlag.AlignLeft)
+                undo = entry.get("undo")
+                if isinstance(undo, dict):
+                    revertible_ids = undo["revertible_action_ids"]
+                    non_revertible_ids = undo["non_revertible_action_ids"]
+                    if non_revertible_ids:
+                        run_layout.addWidget(
+                            QLabel(
+                                self.tr(
+                                    f"{len(non_revertible_ids)} acțiuni nu pot fi inversate automat.",
+                                    f"{len(non_revertible_ids)} actions cannot be undone automatically.",
+                                ),
+                                objectName="muted",
+                            )
+                        )
+                    if revertible_ids:
+                        if entry.get("reverted_at"):
+                            reverted_button = QPushButton(
+                                "✓  " + self.tr("Restaurată", "Restored"),
+                                objectName="headerBtn",
+                            )
+                            reverted_button.setEnabled(False)
+                            run_layout.addWidget(
+                                reverted_button, alignment=Qt.AlignmentFlag.AlignLeft
+                            )
+                        else:
+                            undo_button = QPushButton(
+                                self.tr(
+                                    f"⟲  Revino la starea anterioară ({len(revertible_ids)})",
+                                    f"⟲  Restore previous state ({len(revertible_ids)})",
+                                ),
+                                objectName="headerBtn",
+                            )
+                            undo_button.setCursor(Qt.CursorShape.PointingHandCursor)
+                            undo_button.clicked.connect(
+                                lambda _checked=False, run_id=entry.get("id", ""),
+                                ids=list(revertible_ids), snapshot=undo,
+                                button=undo_button: self.restore_history_run(
+                                    run_id, ids, snapshot, button
+                                )
+                            )
+                            run_layout.addWidget(
+                                undo_button, alignment=Qt.AlignmentFlag.AlignLeft
+                            )
+                history_layout.addWidget(run_card)
+        history_layout.addStretch()
+        scroll.setWidget(history_content)
+        layout.addWidget(scroll, 1)
+
+        note = QLabel(
+            self.tr(
+                "Revenirea pe o rulare restaurează doar valorile de registry cunoscute și numai dacă nu au fost schimbate între timp. Acțiunile marcate nerestaurabile (de exemplu curățări, dezinstalări, servicii sau planuri de alimentare) nu sunt inversate. „Restaurează” folosește backup-ul inițial de registry.",
+                "Per-run restore changes only known registry values and only if they have not changed since that run. Actions marked non-restorable (such as cleanups, uninstallations, services, or power plans) are not undone. “Restore settings” uses the initial registry backup.",
+            ),
+            objectName="muted",
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        buttons = QHBoxLayout()
+        restore_button = QPushButton(
+            "⟲  " + self.tr("Restaurează", "Restore settings"),
+            objectName="softCardBtn",
+        )
+        restore_button.clicked.connect(
+            lambda: (dialog.accept(), self.confirm_revert())
+        )
+        buttons.addWidget(restore_button)
+        buttons.addStretch()
+        close_button = QPushButton(
+            self.tr("Închide", "Close"),
+            objectName="actionPillBtn",
+        )
+        close_button.clicked.connect(dialog.accept)
+        buttons.addWidget(close_button)
+        layout.addLayout(buttons)
+        dialog.exec()
+
+    def restore_history_run(
+        self,
+        entry_id: str,
+        action_ids: list[str],
+        undo: dict[str, Any],
+        button: QPushButton,
+    ) -> None:
+        if not entry_id:
+            self.statusBar().showMessage(
+                self.tr(
+                    "Această intrare veche nu are un identificator sigur pentru restaurare.",
+                    "This older entry has no safe identifier for restoration.",
+                ),
+                8000,
+            )
+            return
+        button.setEnabled(False)
+        button.setText(self.tr("Se restaurează...", "Restoring..."))
+
+        def restored(result: object) -> None:
+            if not isinstance(result, OptimizationRestoreResult):
+                self._set_history_restore_button(
+                    button, self.tr("Reîncearcă restaurarea", "Retry restore"), True
+                )
+                self.statusBar().showMessage(
+                    self.tr(
+                        "Rezultatul restaurării are un format neașteptat.",
+                        "Restore returned an unexpected result.",
+                    ),
+                    10000,
+                )
+                return
+            message = self.tr(
+                f"Restaurate: {result.restored_values}; deja la starea inițială: {result.unchanged_values}; conflicte omise: {result.conflict_values}; erori: {result.failed_values}.",
+                f"Restored: {result.restored_values}; already original: {result.unchanged_values}; conflicts skipped: {result.conflict_values}; errors: {result.failed_values}.",
+            )
+            if result.complete:
+                try:
+                    saved = mark_optimization_history_reverted(
+                        self.settings.value("optimization_history", "[]"),
+                        entry_id,
+                        datetime.now().astimezone().isoformat(timespec="seconds"),
+                    )
+                    self.settings.setValue("optimization_history", saved)
+                    self.settings.sync()
+                    if self.settings.status() != QSettings.Status.NoError:
+                        raise OSError("Could not save the updated optimization history.")
+                    self._set_history_restore_button(
+                        button, "✓  " + self.tr("Restaurată", "Restored"), False
+                    )
+                except (TypeError, ValueError, OSError) as exc:
+                    self._set_history_restore_button(
+                        button, self.tr("Reîncearcă restaurarea", "Retry restore"), True
+                    )
+                    message += self.tr(
+                        f" Jurnalul nu a putut fi actualizat: {exc}",
+                        f" History could not be updated: {exc}",
+                    )
+            else:
+                self._set_history_restore_button(
+                    button, self.tr("Reîncearcă restaurarea", "Retry restore"), True
+                )
+            self.statusBar().showMessage(message, 12000)
+
+        def failed(error: str) -> None:
+            self._set_history_restore_button(
+                button, self.tr("Reîncearcă restaurarea", "Retry restore"), True
+            )
+            self.statusBar().showMessage(
+                self.tr(
+                    f"Restaurarea pe rulare a eșuat: {error}",
+                    f"Per-run restore failed: {error}",
+                ),
+                10000,
+            )
+
+        started = self.run_background_task(
+            lambda: restore_optimization_run(
+                action_ids, undo["before"], undo["after"]
+            ),
+            restored,
+            on_failed=failed,
+        )
+        if not started:
+            self._set_history_restore_button(
+                button,
+                self.tr(
+                    f"⟲  Revino la starea anterioară ({len(action_ids)})",
+                    f"⟲  Restore previous state ({len(action_ids)})",
+                ),
+                True,
+            )
+
+    @staticmethod
+    def _set_history_restore_button(
+        button: QPushButton, text: str, enabled: bool
+    ) -> None:
+        try:
+            button.setText(text)
+            button.setEnabled(enabled)
+        except RuntimeError:
+            pass
+
+    def _toggle_history_details(self, details: QLabel, button: QPushButton) -> None:
+        visible = not details.isVisible()
+        details.setVisible(visible)
+        button.setText(
+            self.tr("Ascunde setările", "Hide settings")
+            if visible
+            else self.tr("Vezi setările", "Show settings")
+        )
 
     def _reset_apply_button(self) -> None:
         if hasattr(self, "opt_apply_button") and self.opt_apply_button:
@@ -3930,6 +7317,11 @@ class WinTweaker(QMainWindow):
 
     @Slot(str)
     def on_failed(self, error: str) -> None:
+        self._update_optimization_notification(
+            self.tr("Aplicarea a eșuat", "Applying tweaks failed"),
+            error,
+            state="error",
+        )
         self.statusBar().showMessage(self.tr(f"Optimizarea a eșuat: {error}", f"Optimization failed: {error}"), 10000)
 
     @Slot()
@@ -4111,7 +7503,8 @@ class WinTweaker(QMainWindow):
         self.tray_available = QSystemTrayIcon.isSystemTrayAvailable()
         if self.tray_available:
             self.tray_icon.activated.connect(self._tray_activated)
-            self.tray_icon.show()
+            if self.background_mode:
+                self.tray_icon.show()
         elif self.background_mode:
             self.background_mode = False
             self.settings.setValue("background_mode", False)
@@ -4219,14 +7612,20 @@ class WinTweaker(QMainWindow):
         if drift and drift != getattr(self, "_last_drift", []):
             self._last_drift = drift
             if hasattr(self, "drift_label"):
-                self.drift_label.setText(self.tr("⚠ Setare modificată", "⚠ Setting changed"))
+                self.drift_label.setText(
+                    self.tr("Setare modificată", "Setting changed")
+                )
                 self.drift_label.setVisible(True)
             if hasattr(self, "apply_button"):
                 self.apply_button.setVisible(True)
+            self._show_drift_flash_card(drift, self.profile)
             if hasattr(self, "tray_icon") and self.tray_icon.isVisible():
                 self.tray_icon.showMessage(
                     "VATRIXTweaker",
-                    self.tr("Windows a modificat o optimizare. Apasă Aplică pentru reaplicare.", "Windows changed an optimization. Press Apply to reapply it."),
+                    self.tr(
+                        f"Windows a modificat: {', '.join(self._drift_action_names(drift))}.",
+                        f"Windows changed: {', '.join(self._drift_action_names(drift))}.",
+                    ),
                     QSystemTrayIcon.MessageIcon.Warning,
                     4000,
                 )
@@ -4234,6 +7633,144 @@ class WinTweaker(QMainWindow):
             self._last_drift = []
             if hasattr(self, "drift_label"):
                 self.drift_label.setVisible(False)
+            self._hide_drift_flash_card()
+
+    def _drift_action_names(self, action_ids: list[str]) -> list[str]:
+        labels: dict[str, str] = {}
+        for profile in self.profile_data.values():
+            for action in profile.get("actions", []):
+                labels.setdefault(action["id"], action["label"])
+        names = []
+        for action_id in action_ids:
+            label = labels.get(action_id, action_id.replace("_", " ").capitalize())
+            if self.lang == "EN":
+                label = ACTION_LABELS_EN.get(action_id, label)
+            names.append(label)
+        return names
+
+    def _reopen_drift_flash_card(self) -> None:
+        action_ids = getattr(self, "_last_drift", [])
+        if action_ids:
+            self._show_drift_flash_card(action_ids, self.profile)
+
+    def _show_drift_flash_card(self, action_ids: list[str], profile: str) -> None:
+        if self._drift_flash_card is not None:
+            self._drift_flash_card.deleteLater()
+
+        card = QFrame(self, objectName="driftFlashCard")
+        card.setFixedWidth(380)
+        card_background = "qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #132b45,stop:1 #0a1728)" if self.dark_mode else "#ffffff"
+        card_text = "#e2e8f0" if self.dark_mode else "#1e293b"
+        card.setStyleSheet(f"""
+            QFrame#driftFlashCard {{
+                background: {card_background};
+                border: 2px solid #f59e0b;
+                border-radius: 14px;
+            }}
+            QLabel {{
+                color: {card_text};
+                background: transparent;
+                border: none;
+            }}
+        """)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(9)
+
+        header = QHBoxLayout()
+        title = QLabel(self.tr("⚠ SETARE MODIFICATĂ", "⚠ SETTING CHANGED"))
+        title.setStyleSheet("font-weight: 800; color: #fbbf24;")
+        header.addWidget(title, 1)
+        dismiss = QPushButton("×")
+        dismiss.setFixedSize(26, 26)
+        dismiss.setToolTip(self.tr("Închide notificarea", "Dismiss notification"))
+        dismiss.clicked.connect(self._hide_drift_flash_card)
+        header.addWidget(dismiss)
+        layout.addLayout(header)
+
+        detail = QLabel(
+            self.tr(
+                "Windows a schimbat următoarele optimizări:",
+                "Windows changed these optimizations:",
+            )
+            + "\n"
+            + "\n".join(f"• {name}" for name in self._drift_action_names(action_ids))
+        )
+        detail.setWordWrap(True)
+        layout.addWidget(detail)
+
+        restore = QPushButton(
+            "⟲  " + self.tr("Restaurează optimizarea", "Restore optimization"),
+            objectName="actionPillBtn",
+        )
+        restore.setProperty("driftRestoreButton", True)
+        restore.setToolTip(
+            self.tr(
+                "Reaplică doar optimizările listate.",
+                "Reapply only the listed optimizations.",
+            )
+        )
+        restore.clicked.connect(
+            lambda _checked=False, p=profile, ids=action_ids[:], button=restore:
+                self._restore_drifted_settings(p, ids, button)
+        )
+        layout.addWidget(restore)
+
+        self._drift_flash_card = card
+        card.adjustSize()
+        card.move(max(12, self.width() - card.width() - 18), 48)
+        card.raise_()
+        card.show()
+        self._drift_flash_timer.start()
+
+    def _hide_drift_flash_card(self) -> None:
+        self._drift_flash_timer.stop()
+        if self._drift_flash_card is not None:
+            self._drift_flash_card.hide()
+
+    def _restore_drifted_settings(
+        self,
+        profile: str,
+        action_ids: list[str],
+        button: QPushButton,
+    ) -> None:
+        if self.running:
+            self.statusBar().showMessage(
+                self.tr("Așteaptă finalizarea optimizării curente.", "Wait for the current optimization to finish."),
+                5000,
+            )
+            return
+
+        button.setEnabled(False)
+        button.setText("⏳ " + self.tr("Se restaurează...", "Restoring..."))
+        self._drift_flash_timer.stop()
+
+        def restored(result: object) -> None:
+            details = " | ".join(str(item) for item in result) if isinstance(result, list) else str(result)
+            self.statusBar().showMessage(
+                self.tr(
+                    f"Optimizările modificate au fost reaplicate: {details}",
+                    f"Changed optimizations have been reapplied: {details}",
+                ),
+                8000,
+            )
+            self._hide_drift_flash_card()
+            QTimer.singleShot(500, self.monitor_optimizations)
+
+        def failed(error: str) -> None:
+            button.setEnabled(True)
+            button.setText("⟲  " + self.tr("Restaurează optimizarea", "Restore optimization"))
+            self.statusBar().showMessage(
+                self.tr(f"Restaurarea optimizării a eșuat: {error}", f"Could not restore optimization: {error}"),
+                10000,
+            )
+
+        self.run_background_task(
+            lambda: apply_profile(profile, action_ids),
+            restored,
+            silent=True,
+            on_failed=failed,
+        )
 
     def run_maintenance(self) -> None:
         if self._maintenance_running or self.running:
@@ -4278,21 +7815,75 @@ class WinTweaker(QMainWindow):
 
     def exit_from_tray(self) -> None:
         self._allow_close = True
-        self._cleanup_threads_on_close()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
         self.close()
-        QApplication.quit()
+
+    def _running_worker_threads(self) -> list[QThread]:
+        threads: list[QThread] = []
+        thread_attributes = (
+            "_background_task_thread",
+            "_maintenance_thread",
+            "worker_thread",
+            "_winget_worker_thread",
+            "_winget_detect_thread",
+            "_hardware_monitor_worker",
+            "_stutter_worker",
+        )
+        for attr in thread_attributes:
+            thread = getattr(self, attr, None)
+            if thread is not None and thread.isRunning() and thread not in threads:
+                threads.append(thread)
+
+        for collection_attr in ("_active_winget_workers", "_active_bg_workers"):
+            for item in getattr(self, collection_attr, []):
+                thread = item[0]
+                if thread is not None and thread.isRunning() and thread not in threads:
+                    threads.append(thread)
+        return threads
+
+    def _wait_for_workers_before_exit(self) -> None:
+        timer = getattr(self, "_shutdown_wait_timer", None)
+        if timer is not None and timer.isActive():
+            return
+
+        for child_timer in self.findChildren(QTimer):
+            child_timer.stop()
+        for thread in self._running_worker_threads():
+            thread.quit()
+
+        self._closing_after_animation = False
+        self.setWindowOpacity(1.0)
+        if not self.isVisible():
+            self.show()
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        self.statusBar().showMessage(
+            self.tr(
+                "Se așteaptă terminarea operațiilor active înainte de închidere...",
+                "Waiting for active operations to finish before closing...",
+            )
+        )
+
+        self._shutdown_wait_timer = QTimer(self)
+        self._shutdown_wait_timer.setInterval(100)
+        self._shutdown_wait_timer.timeout.connect(self._finish_exit_when_workers_stop)
+        self._shutdown_wait_timer.start()
+
+    def _finish_exit_when_workers_stop(self) -> None:
+        if self._running_worker_threads():
+            return
+        self._shutdown_wait_timer.stop()
+        self._allow_close = True
+        self.close()
 
     def _cleanup_threads_on_close(self) -> None:
-        for timer_attr in ("live_timer", "junk_timer", "monitor_timer", "maintenance_timer", "_intro_advance_timer"):
-            timer = getattr(self, timer_attr, None)
-            if timer is not None and hasattr(timer, "isActive") and timer.isActive():
-                try:
-                    timer.stop()
-                except Exception:
-                    pass
-        for th_attr in ("_background_task_thread", "_maintenance_thread", "worker_thread", "_winget_worker_thread", "_winget_detect_thread"):
+        self.stop_hardware_monitor()
+        self.stop_stutter_diagnostics()
+        for timer in self.findChildren(QTimer):
+            timer.stop()
+        for th_attr in ("_background_task_thread", "_maintenance_thread", "worker_thread", "_winget_worker_thread", "_winget_detect_thread", "_hardware_monitor_worker", "_stutter_worker"):
             try:
                 th = getattr(self, th_attr, None)
                 if th is not None and hasattr(th, "isRunning") and th.isRunning():
@@ -4331,19 +7922,116 @@ class WinTweaker(QMainWindow):
             return
         super().mousePressEvent(event)
 
+    def _animate_window_opacity(
+        self,
+        start: float,
+        end: float,
+        duration: int,
+        on_finished: Callable[[], None] | None = None,
+    ) -> None:
+        current = self._window_opacity_animation
+        if current is not None:
+            current.stop()
+            current.deleteLater()
+
+        self.setWindowOpacity(start)
+        animation = QPropertyAnimation(self, b"windowOpacity", self)
+        animation.setDuration(duration)
+        animation.setStartValue(start)
+        animation.setEndValue(end)
+        animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._window_opacity_animation = animation
+
+        def finish() -> None:
+            if self._window_opacity_animation is not animation:
+                return
+            self._window_opacity_animation = None
+            animation.deleteLater()
+            if on_finished is not None:
+                on_finished()
+
+        animation.finished.connect(finish)
+        animation.start()
+
+    def _finish_window_state_transition(self) -> None:
+        self._window_state_transition = False
+
     def minimize_animated(self) -> None:
+        if self._window_state_transition or self.isMinimized():
+            return
+        self._window_state_transition = True
+        self._animate_window_opacity(
+            self.windowOpacity(),
+            0.0,
+            120,
+            self._minimize_after_fade,
+        )
+
+    def _minimize_after_fade(self) -> None:
         self.showMinimized()
+        self._window_state_transition = False
 
     def toggle_window_maximized(self) -> None:
+        if self._window_state_transition:
+            return
+        self._window_state_transition = True
+        self.setWindowOpacity(0.0)
         if self.isMaximized():
             self.showNormal()
         else:
             self.showMaximized()
+        self._animate_window_opacity(
+            0.0,
+            1.0,
+            160,
+            self._finish_window_state_transition,
+        )
+
+    def _snap_to_top_if_needed(self, global_pos: QPoint) -> bool:
+        screen = QApplication.screenAt(global_pos)
+        if screen is None or global_pos.y() > screen.geometry().top() + 8:
+            return False
+        if not self.isMaximized():
+            self.showMaximized()
+        return True
+
+    def close_animated(self) -> None:
+        if self._closing_after_animation:
+            return
+        self._closing_after_animation = True
+        self._window_state_transition = True
+        self._animate_window_opacity(
+            self.windowOpacity(),
+            0.0,
+            140,
+            self._close_after_fade,
+        )
+
+    def _close_after_fade(self) -> None:
+        self._window_state_transition = False
+        self.close()
+        if self.background_mode and self._booster_enabled and not self._allow_close:
+            self.setWindowOpacity(1.0)
+        self._closing_after_animation = False
 
     def changeEvent(self, event: Any) -> None:
         if event.type() == event.Type.WindowStateChange:
             if hasattr(self, "custom_title_bar") and self.custom_title_bar:
                 self.custom_title_bar.btn_max.set_maximized(self.isMaximized())
+            was_minimized = self._window_was_minimized
+            self._window_was_minimized = self.isMinimized()
+            if (
+                was_minimized
+                and not self._window_was_minimized
+                and not self._window_state_transition
+            ):
+                self._window_state_transition = True
+                self._animate_window_opacity(
+                    0.0,
+                    1.0,
+                    160,
+                    self._finish_window_state_transition,
+                )
         super().changeEvent(event)
 
     def nativeEvent(self, eventType: Any, message: Any) -> tuple[bool, int]:
@@ -4353,7 +8041,19 @@ class WinTweaker(QMainWindow):
                 from ctypes import wintypes
                 msg = wintypes.MSG.from_address(int(message))
                 WM_NCHITTEST = 0x0084
+                WM_NCLBUTTONDOWN = 0x00A1
                 WM_NCLBUTTONDBLCLK = 0x00A3
+                WM_EXITSIZEMOVE = 0x0232
+                if msg.message == WM_NCLBUTTONDOWN:
+                    self._native_titlebar_drag = msg.wParam == 2
+                elif msg.message == WM_EXITSIZEMOVE and self._native_titlebar_drag:
+                    self._native_titlebar_drag = False
+                    frame = self.frameGeometry()
+                    screen = QApplication.screenAt(frame.center())
+                    if screen is not None and frame.top() <= screen.geometry().top() + 8:
+                        if not self.isMaximized():
+                            self.showMaximized()
+                    return False, 0
                 if msg.message == WM_NCLBUTTONDBLCLK and msg.wParam == 2:
                     self.toggle_window_maximized()
                     return True, 0
@@ -4400,6 +8100,44 @@ class WinTweaker(QMainWindow):
         return super().nativeEvent(eventType, message)
 
     def closeEvent(self, event: Any) -> None:
+        if not self._allow_close and not self._closing_after_animation:
+            event.ignore()
+            self.close_animated()
+            return
+        self.stop_hardware_monitor()
+        self.stop_stutter_diagnostics()
+        keep_running_in_tray = (
+            getattr(self, "background_mode", False)
+            and getattr(self, "_booster_enabled", False)
+        )
+        if (
+            (not keep_running_in_tray or self._allow_close)
+            and self._running_worker_threads()
+        ):
+            event.ignore()
+            self._wait_for_workers_before_exit()
+            return
+        if keep_running_in_tray and not self._allow_close:
+            event.ignore()
+            self.hide()
+            if hasattr(self, "tray_icon") and self.tray_icon.isVisible():
+                self.tray_icon.showMessage(
+                    "VATRIXTweaker",
+                    self.tr("Aplicația continuă să ruleze în System Tray.", "The app continues running in the System Tray."),
+                    QSystemTrayIcon.MessageIcon.Information,
+                    3000,
+                )
+            return
+        if (
+            getattr(self, "background_mode", False)
+            and not getattr(self, "_booster_enabled", False)
+        ):
+            self._cleanup_threads_on_close()
+            if hasattr(self, "tray_icon"):
+                self.tray_icon.hide()
+            event.accept()
+            self.deleteLater()
+            return
         self._cleanup_threads_on_close()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
@@ -4411,6 +8149,8 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setApplicationName("VATRIXTweaker")
     app.setQuitOnLastWindowClosed(True)
-    window = WinTweaker()
+    window = VATRIXTweaker()
     window.showMaximized()
     sys.exit(app.exec())
+
+WinTweaker = VATRIXTweaker

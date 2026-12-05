@@ -5,15 +5,21 @@ import sys
 import base64
 import ctypes
 import csv
+import hashlib
 import io
 import json
 import os
 import re
 import shutil
+import tempfile
+import time
 import winreg
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional
+from typing import Any, Callable, Iterable, List, Optional
+
+import psutil
 
 from temp_cleanup import format_byte_size, purge_temp_files
 
@@ -125,6 +131,11 @@ def _add_profile_actions():
     """Add conservative profile-specific tweaks after the base profile data loads."""
     extra_actions = {
         "low_end": [
+            {"id": "copilot_widgets_bing", "label": "Elimină Copilot, Widgets și căutarea Bing din Start/Taskbar", "handler": "disable_copilot_widgets_bing"},
+            {"id": "msi_mode", "label": "MSI Mode Utility: activează întreruperile MSI pentru GPU", "handler": "enable_msi_mode"},
+            {"id": "nagle", "label": "Network Gaming Mode: dezactivează Nagle și limitarea de rețea", "handler": "optimize_network_gaming_mode"},
+            {"id": "spectre_meltdown", "label": "Spectre & Meltdown Mitigations: dezactivează protecțiile procesorului", "handler": "disable_spectre_meltdown"},
+            {"id": "core_parking", "label": "Core Parking Disabler: păstrează toate nuclele disponibile", "handler": "disable_core_parking"},
             {"id": "widgets", "label": "Dezactivează Windows Widgets pentru a reduce încărcarea în fundal", "handler": "disable_widgets"},
             {"id": "notifications", "label": "Dezactivează notificările pentru a reduce întreruperile", "handler": "disable_notifications"},
             {"id": "web_search", "label": "Dezactivează rezultatele web din căutarea Start", "handler": "disable_web_search"},
@@ -132,20 +143,31 @@ def _add_profile_actions():
             {"id": "remove_edge", "label": "Dezinstalează Microsoft Edge", "handler": "remove_edge"},
         ],
         "gaming": [
+            {"id": "copilot_widgets_bing", "label": "Elimină Copilot, Widgets și căutarea Bing din Start/Taskbar", "handler": "disable_copilot_widgets_bing"},
             {"id": "hags", "label": "Activează programarea GPU accelerată hardware pentru jocuri", "handler": "enable_hags"},
+            {"id": "msi_mode", "label": "MSI Mode Utility: activează întreruperile MSI pentru GPU", "handler": "enable_msi_mode"},
+            {"id": "nagle", "label": "Network Gaming Mode: dezactivează Nagle și limitarea de rețea", "handler": "optimize_network_gaming_mode"},
+            {"id": "spectre_meltdown", "label": "Spectre & Meltdown Mitigations: dezactivează protecțiile procesorului", "handler": "disable_spectre_meltdown"},
+            {"id": "core_parking", "label": "Core Parking Disabler: păstrează toate nuclele disponibile", "handler": "disable_core_parking"},
             {"id": "widgets", "label": "Dezactivează Windows Widgets în timpul jocurilor", "handler": "disable_widgets"},
             {"id": "notifications", "label": "Dezactivează notificările în timpul jocurilor", "handler": "disable_notifications"},
             {"id": "remove_bloatware", "label": "Elimină aplicațiile Windows opționale (bloatware)", "handler": "remove_bloatware"},
             {"id": "remove_edge", "label": "Dezinstalează Microsoft Edge", "handler": "remove_edge"},
         ],
         "office": [
+            {"id": "copilot_widgets_bing", "label": "Elimină Copilot, Widgets și căutarea Bing din Start/Taskbar", "handler": "disable_copilot_widgets_bing"},
             {"id": "widgets", "label": "Dezactivează Windows Widgets pentru un desktop mai curat", "handler": "disable_widgets"},
             {"id": "web_search", "label": "Dezactivează rezultatele web din căutarea Start", "handler": "disable_web_search"},
             {"id": "remove_bloatware", "label": "Elimină aplicațiile Windows opționale (bloatware)", "handler": "remove_bloatware"},
             {"id": "remove_edge", "label": "Dezinstalează Microsoft Edge", "handler": "remove_edge"},
         ],
         "custom": [
+            {"id": "copilot_widgets_bing", "label": "Elimină Copilot, Widgets și căutarea Bing din Start/Taskbar", "handler": "disable_copilot_widgets_bing"},
             {"id": "hags", "label": "Activează programarea GPU accelerată hardware", "handler": "enable_hags"},
+            {"id": "msi_mode", "label": "MSI Mode Utility: activează întreruperile MSI pentru GPU", "handler": "enable_msi_mode"},
+            {"id": "nagle", "label": "Network Gaming Mode: dezactivează Nagle și limitarea de rețea", "handler": "optimize_network_gaming_mode"},
+            {"id": "spectre_meltdown", "label": "Spectre & Meltdown Mitigations: dezactivează protecțiile procesorului", "handler": "disable_spectre_meltdown"},
+            {"id": "core_parking", "label": "Core Parking Disabler: păstrează toate nuclee disponibile", "handler": "disable_core_parking"},
             {"id": "widgets", "label": "Dezactivează Windows Widgets", "handler": "disable_widgets"},
             {"id": "notifications", "label": "Dezactivează notificările", "handler": "disable_notifications"},
             {"id": "web_search", "label": "Dezactivează rezultatele web din căutarea Start", "handler": "disable_web_search"},
@@ -160,11 +182,66 @@ def _add_profile_actions():
     system_actions = [
         {"id": "telemetry", "label": "Dezactivează telemetria Windows", "handler": "disable_telemetry"},
         {"id": "prefetch", "label": "Curăță memoria cache Prefetch", "handler": "clean_prefetch"},
-        {"id": "nagle", "label": "Optimizează latența rețelei (Nagle)", "handler": "optimize_nagle"},
+    ]
+    for profile in PROFILES.values():
+        unique_actions = []
+        seen_ids = set()
+        for action in profile["actions"]:
+            if action["id"] not in seen_ids:
+                unique_actions.append(action)
+                seen_ids.add(action["id"])
+        profile["actions"] = unique_actions
+        existing = seen_ids
+        profile["actions"].extend(action for action in system_actions if action["id"] not in existing)
+
+    advanced_actions = [
+        {"id": "disable_vbs", "label": "Dezactivează VBS / Memory Integrity ( câștig FPS pe Win11 )", "handler": "disable_vbs"},
+        {"id": "disable_dynamic_tick", "label": "Dezactivează Dynamic Tick pentru latență mai bună", "handler": "disable_dynamic_tick"},
+        {"id": "win32_priority", "label": "Win32PrioritySeparation: priorită jocul din foreground", "handler": "set_win32_priority"},
+        {"id": "disable_gamedvr", "label": "Dezactivează GameDVR și Fullscreen Optimizations", "handler": "disable_gamedvr"},
+        {"id": "disable_memory_compression", "label": "Dezactivează compresia memoriei (16GB+)", "handler": "disable_memory_compression"},
+        {"id": "dism_cleanup", "label": "Curățare componente WinSxS (DISM)", "handler": "dism_component_cleanup"},
+        {"id": "clean_update_cache", "label": "Golește cache-ul Windows Update", "handler": "clean_windows_update_cache"},
+        {"id": "rebuild_icon_cache", "label": "Reconstruiește cache-ul de iconițe", "handler": "rebuild_icon_cache"},
+        {"id": "flush_dns", "label": "Resetează DNS / Winsock / IP", "handler": "flush_dns_reset_network"},
+        {"id": "tcp_autotuning", "label": "Setează TCP autotuning la normal", "handler": "set_tcp_autotuning"},
+        {"id": "disable_tips", "label": "Dezactivează tips & sugestii Windows", "handler": "disable_tips_suggestions"},
+        {"id": "disable_activity_history", "label": "Dezactivează istoricul de activitate", "handler": "disable_activity_history"},
+        {"id": "disable_fast_startup", "label": "Dezactivează Fast Startup (boot curat)", "handler": "disable_fast_startup"},
+        {"id": "disable_cortana", "label": "Dezactivează Cortana și căutarea Bing", "handler": "disable_cortana"},
+        {"id": "deeper_cleanup", "label": "Curățare avansată (Windows.old, dump-uri, log-uri CBS)", "handler": "deeper_cleanup"},
+        {"id": "clear_d3dshader_cache", "label": "Șterge cache-ul shadere Direct3D", "handler": "clear_d3dshader_cache"},
+        {"id": "disable_nvidia_telemetry", "label": "Dezactivează telemetria NVIDIA", "handler": "disable_nvidia_telemetry"},
+        {"id": "disable_nvidia_ansel", "label": "Dezactivează NVIDIA Ansel (overlay)", "handler": "disable_nvidia_ansel"},
+        {"id": "disable_nvidia_shadowplay", "label": "Dezactivează NVIDIA ShadowPlay (înregistrare instant)", "handler": "disable_nvidia_shadowplay"},
+        {"id": "disable_amd_relive", "label": "Dezactivează AMD ReLive / Radeon Overlay", "handler": "disable_amd_relive"},
+        {"id": "disable_amd_telemetry", "label": "Dezactivează telemetria AMD", "handler": "disable_amd_telemetry"},
+        {"id": "clear_amd_shader_cache", "label": "Șterge cache-ul shadere AMD", "handler": "clear_amd_shader_cache"},
+        {"id": "disable_intel_telemetry", "label": "Dezactivează telemetria Intel", "handler": "disable_intel_telemetry"},
+        {"id": "clear_intel_shader_cache", "label": "Șterge cache-ul shadere Intel", "handler": "clear_intel_shader_cache"},
+        {"id": "enable_ultimate_performance", "label": "Activează planul Ultimate Performance", "handler": "set_ultimate_performance"},
+        {"id": "disable_power_throttling", "label": "Dezactivează Power Throttling", "handler": "disable_power_throttling"},
+        {"id": "disable_fullscreen_optimizations", "label": "Dezactivează Fullscreen Optimizations", "handler": "disable_fullscreen_optimizations"},
+        {"id": "clear_gpu_shader_caches", "label": "Șterge cache-urile shadere GPU (D3D + vendor)", "handler": "clear_gpu_shader_caches"},
+        {"id": "enable_trim", "label": "Activează TRIM pentru SSD", "handler": "enable_trim"},
+        {"id": "disable_lastaccess_timestamp", "label": "Dezactivează timestamp-ul de acces la fișiere", "handler": "disable_lastaccess_timestamp"},
+        {"id": "disable_8dot3_names", "label": "Dezactivează numele de fișiere 8.3", "handler": "disable_8dot3_names"},
+        {"id": "empty_recycle_bin", "label": "Golește Coșul de reciclare", "handler": "empty_recycle_bin"},
+        {"id": "disable_windows_spotlight", "label": "Dezactivează Windows Spotlight", "handler": "disable_windows_spotlight"},
+        {"id": "disable_search_highlights", "label": "Dezactivează evidențierea căutării Windows", "handler": "disable_search_highlights"},
+        {"id": "show_file_extensions", "label": "Afișează extensiile fișierelor în Explorer", "handler": "show_file_extensions"},
+        {"id": "disable_recent_items_tracking", "label": "Oprește urmărirea fișierelor recente în Start și Explorer", "handler": "disable_recent_items_tracking"},
+        {"id": "clear_clipboard_history", "label": "Șterge istoricul clipboard", "handler": "clear_clipboard_history"},
+        {"id": "disable_remote_assistance", "label": "Dezactivează asistența la distanță", "handler": "disable_remote_assistance"},
+        {"id": "disable_smbv1", "label": "Dezactivează SMBv1", "handler": "disable_smbv1"},
+        {"id": "set_dns_cloudflare", "label": "Setează DNS Cloudflare (1.1.1.1)", "handler": "set_dns_cloudflare"},
+        {"id": "disable_ipv6", "label": "Dezactivează IPv6", "handler": "disable_ipv6"},
     ]
     for profile in PROFILES.values():
         existing = {action["id"] for action in profile["actions"]}
-        profile["actions"].extend(action for action in system_actions if action["id"] not in existing)
+        profile["actions"].extend(
+            action for action in advanced_actions if action["id"] not in existing
+        )
 
     for action in PROFILES["office"]["actions"]:
         if action["id"] == "search_indexing":
@@ -322,6 +399,36 @@ def disable_window_animations(profile_name: str) -> str:
     return "Animațiile ferestrelor au fost dezactivate." if "success" in res.lower() else res
 
 
+def show_file_extensions(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    result = _set_registry_dword(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+        "HideFileExt",
+        0,
+    )
+    return (
+        "Extensiile fișierelor vor fi afișate în File Explorer."
+        if "success" in result.lower()
+        else result
+    )
+
+
+def disable_recent_items_tracking(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    result = _set_registry_dword(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+        "Start_TrackDocs",
+        0,
+    )
+    return (
+        "Urmărirea fișierelor recente în Start și Explorer a fost dezactivată."
+        if "success" in result.lower()
+        else result
+    )
+
+
 def disable_widgets(profile_name: str) -> str:
     res1 = _set_registry_dword(
         r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
@@ -363,6 +470,48 @@ def disable_web_search(profile_name: str) -> str:
         ),
     ]
     return "Căutarea web din meniul Start a fost dezactivată." if any("success" in r.lower() for r in results) else "; ".join(results)
+
+
+def disable_copilot_widgets_bing(profile_name: str) -> str:
+    """Disable Copilot, Widgets and web/Bing search integration reversibly."""
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+
+    results = [
+        _set_registry_dword(
+            r"HKCU\Software\Policies\Microsoft\Windows\WindowsCopilot",
+            "TurnOffWindowsCopilot",
+            1,
+        ),
+        _set_registry_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            "ShowCopilotButton",
+            0,
+        ),
+        _set_registry_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            "TaskbarDa",
+            0,
+        ),
+        _set_registry_dword(
+            r"HKLM\SOFTWARE\Policies\Microsoft\Dsh",
+            "AllowNewsAndInterests",
+            0,
+        ),
+        _set_registry_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search",
+            "BingSearchEnabled",
+            0,
+        ),
+        _set_registry_dword(
+            r"HKCU\Software\Policies\Microsoft\Windows\Explorer",
+            "DisableSearchBoxSuggestions",
+            1,
+        ),
+    ]
+    if any("success" in result.lower() for result in results):
+        return "Copilot, Widgets și căutarea Bing au fost dezactivate."
+    return "; ".join(results)
 
 
 def enable_search_indexing(profile_name: str) -> str:
@@ -423,7 +572,7 @@ def remove_bloatware(profile_name: str) -> str:
 def remove_edge(profile_name: str) -> str:
     if not _is_windows():
         return "Funcție disponibilă doar pe Windows."
-    policy_result = _set_registry_dword(
+    _set_registry_dword(
         r"HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate",
         "Uninstall{56eb18f8-b008-4cbd-b6d2-8c97fe7e9062}",
         1,
@@ -1163,6 +1312,262 @@ def get_memory_status() -> dict:
     return {"total": status.total, "available": status.available, "used": status.total - status.available}
 
 
+DEFAULT_GAME_PROCESSES = [
+    "cs2.exe", "valorant.exe", "valorant-win64-shipping.exe",
+    "fortniteclient-win64-shipping.exe", "r5apex.exe", "apex_legends.exe",
+    "gta5.exe", "gta5_enhanced.exe", "rdr2.exe", "cyberpunk2077.exe",
+    "witcher3.exe", "eldenring.exe", "darksoulsiii.exe", "sekiro.exe",
+    "baldursgate3.exe", "bg3_dx11.exe", "bg3.exe",
+    "overwatch.exe", "overwatch_2.exe", "minecraft.windows.exe",
+    "javaw.exe", "league of legends.exe", "leagueclient.exe",
+    "dota2.exe", "hl2.exe", "cod.exe", "cod24-cod.exe",
+    "mw3.exe", "mw2.exe", "blackops6.exe", "warzone.exe",
+    "pubg.exe", "tslgame.exe", "rustclient.exe", "rust.exe",
+    "destiny2.exe", "starfield.exe", "forzahorizon5.exe",
+    "forzahorizon4.exe", "forzamotorsport.exe", "robloxplayerbeta.exe",
+    "rocketleague.exe", "deadbydaylight.exe", "dbd.exe",
+    "rainbow6.exe", "rainbowsix_vulkan.exe", "rainbowsix.exe",
+    "fc25.exe", "fc24.exe", "efootball.exe", "nba2k25.exe",
+]
+
+
+def get_running_game_processes(game_names: Iterable[str]) -> List[str]:
+    wanted = {str(name).strip().lower() for name in game_names if str(name).strip()}
+    if not wanted:
+        return []
+    running = set()
+    try:
+        for process in psutil.process_iter(["name"]):
+            name = str(process.info.get("name") or "").strip().lower()
+            if name in wanted:
+                running.add(name)
+    except (OSError, psutil.Error):
+        pass
+    return sorted(running)
+
+
+def get_active_power_scheme() -> Optional[str]:
+    if not _is_windows():
+        return None
+    result = _run_windows_command(["powercfg", "/getactivescheme"])
+    match = re.search(r"([a-f0-9]{8}-[a-f0-9-]{27})", result, re.I)
+    return match.group(1).lower() if match else None
+
+
+_GAME_BOOST_ORIGINAL: dict = {}
+
+
+def _reg_read_dword(root, path: str, name: str) -> Optional[int]:
+    try:
+        with winreg.OpenKey(root, path, 0, winreg.KEY_READ) as key:
+            value, _ = winreg.QueryValueEx(key, name)
+            return int(value)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+
+
+def _reg_write_dword(root, path: str, name: str, value: int) -> bool:
+    try:
+        with winreg.OpenKey(root, path, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, int(value))
+        return True
+    except OSError:
+        return False
+
+
+def _set_game_process_priority(game_names: Optional[Iterable[str]]) -> None:
+    if not game_names or not _is_windows():
+        return
+    wanted = {str(name).strip().lower() for name in game_names if str(name).strip()}
+    if not wanted:
+        return
+    high = getattr(psutil, "HIGH_PRIORITY_CLASS", None)
+    if high is None:
+        return
+    try:
+        for process in psutil.process_iter(["name"]):
+            name = str(process.info.get("name") or "").strip().lower()
+            if name in wanted:
+                try:
+                    process.nice(high)
+                except (psutil.Error, OSError):
+                    pass
+    except (psutil.Error, OSError):
+        pass
+
+
+def _restore_game_boost_registry() -> None:
+    original = _GAME_BOOST_ORIGINAL
+    if not original:
+        return
+    if original.get("win32_priority") is not None:
+        _reg_write_dword(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\PriorityControl",
+            "Win32PrioritySeparation",
+            original["win32_priority"],
+        )
+    if original.get("game_dvr") is not None:
+        _reg_write_dword(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\GameDVR",
+            "AppCaptureEnabled",
+            original["game_dvr"],
+        )
+    if original.get("game_mode") is not None:
+        _reg_write_dword(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\GameBar",
+            "AutoGameModeEnabled",
+            original["game_mode"],
+        )
+    original.clear()
+
+
+def activate_game_power_boost(game_names: Optional[Iterable[str]] = None) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+
+    if not _GAME_BOOST_ORIGINAL:
+        _GAME_BOOST_ORIGINAL["win32_priority"] = _reg_read_dword(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\PriorityControl",
+            "Win32PrioritySeparation",
+        )
+        _GAME_BOOST_ORIGINAL["game_dvr"] = _reg_read_dword(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\GameDVR",
+            "AppCaptureEnabled",
+        )
+        _GAME_BOOST_ORIGINAL["game_mode"] = _reg_read_dword(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\GameBar",
+            "AutoGameModeEnabled",
+        )
+
+    # Foreground priority boost + disable background capture + enable Game Mode
+    _reg_write_dword(
+        winreg.HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\PriorityControl",
+        "Win32PrioritySeparation",
+        0x26,
+    )
+    _reg_write_dword(
+        winreg.HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\GameDVR",
+        "AppCaptureEnabled",
+        0,
+    )
+    _reg_write_dword(
+        winreg.HKEY_CURRENT_USER,
+        r"Software\Microsoft\GameBar",
+        "AutoGameModeEnabled",
+        1,
+    )
+
+    _set_game_process_priority(game_names)
+    _run_windows_command(
+        ["powercfg", "/setactive", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"]
+    )
+    return flush_ram()
+
+
+def restore_power_scheme(power_scheme: Optional[str]) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    restored = False
+    if power_scheme:
+        result = _run_windows_command(["powercfg", "/setactive", power_scheme])
+        if "error" not in result.lower() and "invalid" not in result.lower():
+            restored = True
+    _restore_game_boost_registry()
+    if restored:
+        return "Planul de alimentare inițial a fost restaurat."
+    return "Planul de alimentare inițial nu a putut fi restaurat."
+
+
+def run_latency_benchmark(duration_seconds: float = 5.0) -> dict:
+    """Run a local CPU/RAM/disk quick benchmark."""
+    if not _is_windows():
+        return {"error": "Disponibil doar pe Windows."}
+
+    duration_seconds = max(1.0, float(duration_seconds))
+    cpu_samples = []
+    cpu_start = time.perf_counter()
+    checksum = 0
+    rounds = 0
+    payload = b"VATRIXTweaker" * 8192
+
+    while time.perf_counter() - cpu_start < duration_seconds:
+        checksum = (checksum + int.from_bytes(hashlib.sha256(payload).digest()[:8], "little")) & 0xFFFFFFFF
+        rounds += 1
+        if rounds % 8 == 0:
+            cpu_samples.append(psutil.cpu_percent(interval=0.05))
+
+    elapsed = max(time.perf_counter() - cpu_start, 0.001)
+    cpu_usage = round(sum(cpu_samples) / len(cpu_samples), 1) if cpu_samples else psutil.cpu_percent(interval=0.1)
+
+    memory = get_memory_status()
+    total = int(memory["total"])
+    used = int(memory["used"])
+    ram_used_percent = round((used / total * 100), 1) if total else 0.0
+
+    temp_path = None
+    read_mb_s = 0.0
+    write_mb_s = 0.0
+    block = os.urandom(1024 * 1024)
+    try:
+        fd, temp_path = tempfile.mkstemp(prefix="vatrix_benchmark_", suffix=".bin")
+        os.close(fd)
+        write_start = time.perf_counter()
+        with open(temp_path, "wb", buffering=0) as handle:
+            for _ in range(32):
+                handle.write(block)
+        write_elapsed = max(time.perf_counter() - write_start, 0.001)
+        write_mb_s = round(32 / write_elapsed, 1)
+
+        read_start = time.perf_counter()
+        read_bytes = 0
+        with open(temp_path, "rb", buffering=0) as handle:
+            while True:
+                data = handle.read(1024 * 1024)
+                if not data:
+                    break
+                read_bytes += len(data)
+        read_elapsed = max(time.perf_counter() - read_start, 0.001)
+        read_mb_s = round((read_bytes / (1024 * 1024)) / read_elapsed, 1)
+    except OSError:
+        pass
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+    cpu_score = min(100, round((rounds / elapsed) / 200 * 100))
+    average_disk_mb_s = (read_mb_s + write_mb_s) / 2
+    disk_score = min(100, round(average_disk_mb_s / 1000 * 100))
+    ram_score = min(100, max(0, round(100 - ram_used_percent)))
+    score = min(
+        100,
+        max(0, round((cpu_score * 0.45) + (disk_score * 0.35) + (ram_score * 0.20))),
+    )
+
+    return {
+        "score": score,
+        "cpu_usage": cpu_usage,
+        "cpu_rounds": rounds,
+        "ram_used_percent": ram_used_percent,
+        "ram_used_gb": round(used / (1024 ** 3), 1),
+        "ram_total_gb": round(total / (1024 ** 3), 1),
+        "disk_read_mb_s": read_mb_s,
+        "disk_write_mb_s": write_mb_s,
+        "elapsed_seconds": round(elapsed, 2),
+        "checksum": checksum,
+    }
+
+
 def flush_ram() -> str:
     if not _is_windows():
         return "Funcție disponibilă doar pe Windows."
@@ -1540,10 +1945,14 @@ def get_optimization_state(action_id: str, handler: str | None = None) -> str:
         "hibernate": (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Power", "HibernateEnabled", 0),
         "gamebar": (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0),
         "game_mode": (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1),
+        "nagle": (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", 0xffffffff),
+        "spectre_meltdown": (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "FeatureSettingsOverride", 3),
         "background_apps": (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1),
         "startup_delay": (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec", 0),
         "search_indexing": (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\WSearch", "Start", 2 if handler == "enable_search_indexing" else 4),
         "sysmain": (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\SysMain", "Start", 4),
+        "show_file_extensions": (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "HideFileExt", 0),
+        "disable_recent_items_tracking": (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_TrackDocs", 0),
     }
     check = checks.get(action_id)
     if check is None:
@@ -1601,7 +2010,92 @@ def clean_prefetch(profile_name: str) -> str:
     return res
 
 
-def optimize_nagle(profile_name: str) -> str:
+def enable_msi_mode(profile_name: str) -> str:
+    """Enable MSI interrupts for PCI display adapter devices."""
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+
+    script = (
+        "$enum='HKLM:\\SYSTEM\\CurrentControlSet\\Enum'; "
+        "$count=0; "
+        "Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.Class -eq 'Display' -and $_.InstanceId -like 'PCI*' } | "
+        "ForEach-Object { "
+        "$devicePath=Join-Path $enum $_.InstanceId; "
+        "$propertiesPath=Join-Path $devicePath 'Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties'; "
+        "New-Item -Path $propertiesPath -Force -ErrorAction SilentlyContinue | Out-Null; "
+        "New-ItemProperty -Path $propertiesPath -Name MsiSupported -PropertyType DWord -Value 1 -Force -ErrorAction SilentlyContinue | Out-Null; "
+        "$count++ "
+        "}; "
+        "Write-Output (\"MSI Mode enabled for $count GPU device(s).\")"
+    )
+    res = _run_windows_command(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+    if "gpu" in res.lower() or "msi" in res.lower() or "success" in res.lower():
+        return f"MSI Mode activat pentru GPU. Repornirea Windows este recomandată. ({res.strip()})"
+    if not res.strip():
+        return "MSI Mode a fost aplicat dispozitivului GPU. Repornirea Windows este recomandată."
+    return res
+
+
+def disable_spectre_meltdown(profile_name: str) -> str:
+    """Disable Windows CPU speculative-execution mitigations for gaming."""
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    script = (
+        "$p='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management'; "
+        "New-ItemProperty -Path $p -Name FeatureSettingsOverride -PropertyType DWord -Value 3 -Force | Out-Null; "
+        "New-ItemProperty -Path $p -Name FeatureSettingsOverrideMask -PropertyType DWord -Value 3 -Force | Out-Null; "
+        "Write-Output 'Spectre Meltdown mitigations disabled.'"
+    )
+    res = _run_windows_command(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+    if "spectre meltdown" in res.lower() or "success" in res.lower() or not res.strip():
+        return "Mitigările Spectre/Meltdown au fost dezactivate. Protecția sistemului este redusă."
+    return res
+
+
+def disable_core_parking(profile_name: str) -> str:
+    """Keep all logical cores available by setting core parking minimum cores to 100%."""
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+
+    processor_subgroup = "54533251-82be-4824-96c1-8b60b50d1dd1"
+    core_parking_min_cores = "0cc5b647-c1df-4637-82ad-0e0e49ef7f22"
+
+    list_out = _run_windows_command(["powercfg", "/list"])
+    scheme_guids = list(dict.fromkeys(
+        guid.lower()
+        for guid in re.findall(r"GUID:\s*([a-f0-9-]{36})", list_out, re.I)
+    ))
+    if not scheme_guids:
+        active = _run_silent(["powercfg", "/getactivescheme"])
+        match = re.search(r"([a-f0-9-]{36})", (active.stdout or ""), re.I)
+        scheme_guids = [match.group(1).lower()] if match else ["scheme_current"]
+
+    for scheme in scheme_guids:
+        _run_windows_command([
+            "powercfg", "/setacvalueindex", scheme,
+            processor_subgroup, core_parking_min_cores, "100",
+        ])
+        _run_windows_command([
+            "powercfg", "/setdcvalueindex", scheme,
+            processor_subgroup, core_parking_min_cores, "100",
+        ])
+
+    active_scheme = None
+    for line in list_out.splitlines():
+        if "*" in line:
+            active_match = re.search(r"GUID:\s*([a-f0-9-]{36})", line, re.I)
+            if active_match:
+                active_scheme = active_match.group(1)
+                break
+    if active_scheme:
+        _run_windows_command(["powercfg", "/setactive", active_scheme])
+    else:
+        _run_windows_command(["powercfg", "/setactive", "scheme_current"])
+    return "Core Parking a fost dezactivat: toate nucleele sunt configurate pentru utilizare disponibilă."
+
+
+def optimize_network_gaming_mode(profile_name: str) -> str:
     if not _is_windows():
         return "Funcție disponibilă doar pe Windows."
     script = (
@@ -1609,12 +2103,20 @@ def optimize_nagle(profile_name: str) -> str:
         "Get-ChildItem $base -ErrorAction SilentlyContinue | ForEach-Object { "
         "New-ItemProperty -Path $_.PSPath -Name TcpAckFrequency -PropertyType DWord -Value 1 -Force | Out-Null; "
         "New-ItemProperty -Path $_.PSPath -Name TCPNoDelay -PropertyType DWord -Value 1 -Force | Out-Null }; "
-        "Write-Output 'Nagle TCP settings optimized.'"
+        "$profile='HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile'; "
+        "New-ItemProperty -Path $profile -Name NetworkThrottlingIndex -PropertyType DWord -Value 0xffffffff -Force | Out-Null; "
+        "New-ItemProperty -Path $profile -Name SystemResponsiveness -PropertyType DWord -Value 0 -Force | Out-Null; "
+        "Write-Output 'Network Gaming Mode enabled.'"
     )
     res = _run_windows_command(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-    if "nagle" in res.lower() or "success" in res.lower():
-        return "Latența rețelei (Nagle) a fost optimizată."
+    if "network gaming mode" in res.lower() or "success" in res.lower() or not res.strip():
+        return "Network Gaming Mode activat: Nagle și limitarea rețelei au fost dezactivate."
     return res
+
+
+def optimize_nagle(profile_name: str) -> str:
+    """Backward-compatible handler name for saved profiles and integrations."""
+    return optimize_network_gaming_mode(profile_name)
 
 
 def disable_animations(profile_name: str) -> str:
@@ -1637,6 +2139,652 @@ def disable_animations(profile_name: str) -> str:
     return "Animațiile de sistem au fost dezactivate." if "success" in res.lower() else res
 
 
+def _run_powershell(script: str) -> str:
+    return _run_windows_command(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]
+    )
+
+
+def disable_vbs(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _set_registry_dword(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard",
+        "EnableVirtualizationBasedSecurity",
+        0,
+    )
+    res = _set_registry_dword(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+        "Enabled",
+        0,
+    )
+    if "success" in res.lower():
+        return "VBS / Memory Integrity dezactivat (necesită restart)."
+    return res
+
+
+def disable_dynamic_tick(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    res = _run_windows_command(["bcdedit", "/set", "disabledynamictick", "yes"])
+    if "success" in res.lower() or not res.strip():
+        return "Dynamic Tick dezactivat (necesită restart)."
+    return res
+
+
+def set_win32_priority(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    res = _set_registry_dword(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl",
+        "Win32PrioritySeparation",
+        0x26,
+    )
+    if "success" in res.lower():
+        return "Win32PrioritySeparation setat pentru prioritizarea jocurilor."
+    return res
+
+
+def disable_gamedvr(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _set_registry_dword(r"HKCU\System\GameConfigStore", "GameDVR", 0)
+    res = _set_registry_dword(
+        r"HKCU\System\GameConfigStore", "GameDVR_FSEBehaviorMode", 2
+    )
+    _set_registry_dword(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0
+    )
+    if "success" in res.lower():
+        return "GameDVR și Fullscreen Optimizations dezactivate."
+    return res
+
+
+def disable_memory_compression(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    res = _run_powershell("Get-MMAgent | Set-MMAgent -MemoryCompression $false")
+    if not res.strip() or "success" in res.lower():
+        return "Compresia memoriei dezactivată (necesită restart)."
+    return res
+
+
+def dism_component_cleanup(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    res = _run_windows_command(
+        ["dism", "/Online", "/Cleanup-Image", "/StartComponentCleanup"]
+    )
+    if "success" in res.lower() or "completed" in res.lower() or not res.strip():
+        return "Curățarea componentelor WinSxS a fost pornită."
+    return res
+
+
+def clean_windows_update_cache(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_windows_command(["net", "stop", "wuauserv"])
+    _run_windows_command(["net", "stop", "bits"])
+    res = _run_powershell(
+        "Remove-Item -Path 'C:\\Windows\\SoftwareDistribution\\Download\\*' "
+        "-Recurse -Force -ErrorAction SilentlyContinue"
+    )
+    _run_windows_command(["net", "start", "bits"])
+    _run_windows_command(["net", "start", "wuauserv"])
+    if not res.strip() or "success" in res.lower():
+        return "Cache-ul Windows Update a fost golit."
+    return res
+
+
+def rebuild_icon_cache(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_windows_command(["taskkill", "/f", "/im", "explorer.exe"])
+    _run_powershell(
+        "Remove-Item -Path \"$env:LOCALAPPDATA\\IconCache.db\" -Force -ErrorAction SilentlyContinue; "
+        "Remove-Item -Path \"$env:LOCALAPPDATA\\Microsoft\\Windows\\Explorer\\iconcache*\" "
+        "-Force -ErrorAction SilentlyContinue"
+    )
+    _run_windows_command(["start", "explorer.exe"])
+    return "Cache-ul de iconițe a fost reconstruit."
+
+
+def flush_dns_reset_network(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_windows_command(["ipconfig", "/flushdns"])
+    _run_windows_command(["netsh", "winsock", "reset"])
+    _run_windows_command(["netsh", "int", "ip", "reset"])
+    return "DNS, Winsock și IP au fost resetate (necesită restart)."
+
+
+def set_tcp_autotuning(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    res = _run_windows_command(
+        ["netsh", "int", "tcp", "set", "global", "autotuninglevel=normal"]
+    )
+    if "ok" in res.lower() or not res.strip():
+        return "TCP autotuning setat la normal."
+    return res
+
+
+def disable_tips_suggestions(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    base = r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+    _set_registry_dword(base, "SilentInstalledAppsEnabled", 0)
+    _set_registry_dword(base, "SystemPaneSuggestionsEnabled", 0)
+    _set_registry_dword(base, "SoftLandingEnabled", 0)
+    res = _set_registry_dword(base, "SubscribedContent-338389Enabled", 0)
+    if "success" in res.lower():
+        return "Sugestiile și tips-urile Windows au fost dezactivate."
+    return res
+
+
+def disable_activity_history(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _set_registry_dword(
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\System", "EnableActivityFeed", 0
+    )
+    _set_registry_dword(
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\System", "PublishUserActivities", 0
+    )
+    res = _set_registry_dword(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\ActivityFeed", "Enabled", 0
+    )
+    if "success" in res.lower():
+        return "Istoricul de activitate a fost dezactivat."
+    return res
+
+
+def disable_fast_startup(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    res = _set_registry_dword(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+        "HiberbootEnabled",
+        0,
+    )
+    if "success" in res.lower():
+        return "Fast Startup dezactivat (boot curat)."
+    return res
+
+
+def disable_cortana(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _set_registry_dword(
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search",
+        "AllowCortana",
+        0,
+    )
+    res = _set_registry_dword(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search",
+        "BingSearchEnabled",
+        0,
+    )
+    if "success" in res.lower():
+        return "Cortana și căutarea Bing au fost dezactivate."
+    return res
+
+
+def get_disk_health() -> dict:
+    """Return a detailed SMART/health snapshot for the physical disks."""
+    if not _is_windows():
+        return {"available": False, "message": "Disponibil doar pe Windows."}
+    script = (
+        "Get-PhysicalDisk | ForEach-Object { "
+        "$r = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue; "
+        "[PSCustomObject]@{ "
+        "Name=$_.FriendlyName; Health=$_.HealthStatus; DeviceId=$_.DeviceId; "
+        "MediaType=('' + $_.MediaType); BusType=('' + $_.BusType); "
+        "SizeGB=[math]::Round($_.Size/1GB,0); "
+        "Temp=('' + $r.Temperature); TempMax=('' + $r.TemperatureMax); "
+        "Wear=('' + $r.Wear); PowerOnHours=('' + $r.PowerOnHours); "
+        "ReadErrors=('' + $r.ReadErrorsTotal); WriteErrors=('' + $r.WriteErrorsTotal) "
+        "} } | ConvertTo-Json -Compress"
+    )
+    raw = _run_powershell(script)
+    try:
+        disk_data = json.loads(raw) if raw.strip() else []
+    except (ValueError, TypeError):
+        disk_data = []
+    if isinstance(disk_data, dict):
+        disk_data = [disk_data]
+    if not isinstance(disk_data, list):
+        disk_data = []
+
+    disks = []
+    for item in disk_data:
+        if not isinstance(item, dict):
+            continue
+        wear = str(item.get("Wear") or "")
+        device_id = str(item.get("DeviceId") or "")
+        try:
+            wear_valid = 0.0 < float(wear) < 100.0
+        except (TypeError, ValueError):
+            wear_valid = False
+        if not wear_valid:
+            wear = ""
+            smart_wear = _smartctl_wear(device_id) if device_id else ""
+            if smart_wear:
+                wear = smart_wear
+            else:
+                ata_wear = _ata_smart_wear(str(item.get("Name") or ""))
+                if ata_wear:
+                    wear = ata_wear
+        disks.append(
+            {
+                "name": str(item.get("Name") or "Disk"),
+                "health": str(item.get("Health") or "Unknown"),
+                "media": str(item.get("MediaType") or ""),
+                "bus": str(item.get("BusType") or ""),
+                "size": str(item.get("SizeGB") or ""),
+                "temp": str(item.get("Temp") or ""),
+                "temp_max": str(item.get("TempMax") or ""),
+                "wear": wear,
+                "hours": str(item.get("PowerOnHours") or ""),
+                "read_errors": str(item.get("ReadErrors") or ""),
+                "write_errors": str(item.get("WriteErrors") or ""),
+            }
+        )
+
+    if not disks:
+        # Older Windows systems may not expose physical disk details through Storage cmdlets.
+        wmi = _run_windows_command(["wmic", "diskdrive", "get", "status"])
+        for line in wmi.splitlines()[1:]:
+            status = line.strip()
+            if status:
+                disks.append(
+                    {
+                        "name": "Disk",
+                        "health": status,
+                        "media": "",
+                        "bus": "",
+                        "size": "",
+                        "temp": "",
+                        "temp_max": "",
+                        "wear": "",
+                        "hours": "",
+                        "read_errors": "",
+                        "write_errors": "",
+                    }
+                )
+
+    volumes = []
+    vol_raw = _run_powershell(
+        "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | "
+        "ForEach-Object { [PSCustomObject]@{ "
+        "Letter=('' + $_.DeviceID); SizeGB=[math]::Round($_.Size/1GB,0); "
+        "FreeGB=[math]::Round($_.FreeSpace/1GB,0) } } | ConvertTo-Json -Compress"
+    )
+    if vol_raw.strip():
+        try:
+            volume_data = json.loads(vol_raw)
+        except (ValueError, TypeError):
+            volume_data = []
+        if isinstance(volume_data, dict):
+            volume_data = [volume_data]
+        if not isinstance(volume_data, list):
+            volume_data = []
+        for volume in volume_data:
+            if not isinstance(volume, dict):
+                continue
+            size = volume.get("SizeGB") or 0
+            free = volume.get("FreeGB") or 0
+            used_pct = int(round((size - free) / size * 100)) if size else 0
+            volumes.append(
+                {
+                    "letter": str(volume.get("Letter") or ""),
+                    "size": str(size),
+                    "free": str(free),
+                    "used_pct": str(used_pct),
+                }
+            )
+
+    result = {"available": bool(disks), "disks": disks, "volumes": volumes}
+    if not disks:
+        result["message"] = "Nu s-au putut citi datele SMART pentru discuri."
+    return result
+
+
+def _find_smartctl() -> str:
+    bundled = Path(__file__).resolve().parent / "bin" / "smartctl.exe"
+    if bundled.is_file():
+        return str(bundled)
+    found = shutil.which("smartctl")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\smartmontools\bin\smartctl.exe",
+        r"C:\Program Files (x86)\smartmontools\bin\smartctl.exe",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return ""
+
+
+def _smartctl_wear(device_id: str) -> str:
+    """Best-effort wear (percentage used) via smartctl."""
+    smartctl = _find_smartctl()
+    if not smartctl or not device_id:
+        return ""
+    try:
+        proc = subprocess.run(
+            [smartctl, "-A", f"/dev/pd{device_id}"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            **_silent_process_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    for line in output.splitlines():
+        low = line.lower()
+        if "percentage used" in low:
+            match = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
+            if match:
+                value = float(match.group(1))
+                if 0.0 <= value <= 100.0:
+                    return str(int(round(value)))
+        if "wear leveling count" in low:
+            match = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
+            if match:
+                value = float(match.group(1))
+                if 0.0 <= value <= 100.0:
+                    return str(int(round(100.0 - value)))
+    return ""
+
+
+def _ata_smart_wear(model_name: str) -> str:
+    """Best-effort wear (percentage used) from ATA SMART attributes (SATA)."""
+    if not _is_windows():
+        return ""
+    script = (
+        "Get-CimInstance -Namespace root/wmi -ClassName MSStorageDriver_ATAPISmartData "
+        "-ErrorAction SilentlyContinue | ForEach-Object { "
+        "$b = $_.VendorSpecific; "
+        "$out = @(); "
+        "for ($i=2; $i -lt 512; $i+=12) { "
+        "$id = $b[$i]; "
+        "$val = $b[$i+3]; "
+        "$raw = $b[$i+7]; "
+        "if ($id -eq 177 -or $id -eq 202 -or $id -eq 232) { "
+        "$out += ('{0}:{1}:{2}' -f $id, $val, $raw) } }; "
+        "($out -join ',') } | ConvertTo-Json -Compress"
+    )
+    raw = _run_powershell(script)
+    if not raw.strip():
+        return ""
+    try:
+        entries = json.loads(raw)
+    except (ValueError, TypeError):
+        return ""
+    if isinstance(entries, str):
+        entries = [entries]
+    if not isinstance(entries, list):
+        entries = [entries]
+    for entry in entries:
+        if not isinstance(entry, str):
+            continue
+        for chunk in entry.split(","):
+            parts = chunk.split(":")
+            if len(parts) != 3:
+                continue
+            attr_id, value, raw_low = parts
+            try:
+                value_i = int(value)
+                raw_i = int(raw_low)
+            except ValueError:
+                continue
+            if attr_id == "232" or attr_id == "202":
+                used = raw_i & 0xFF
+                if 0 <= used <= 100:
+                    return str(int(round(used)))
+            elif attr_id == "177":
+                if 0 <= value_i <= 100:
+                    return str(int(round(100 - value_i)))
+    return ""
+
+
+def deeper_cleanup(profile_name: str) -> str:
+    """Best-effort removal of Windows.old, crash dumps and CBS logs."""
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    script = (
+        "$targets = @('C:\\Windows.old', "
+        "\"$env:LOCALAPPDATA\\CrashDumps\", 'C:\\Windows\\Logs\\CBS'); "
+        "foreach ($t in $targets) { "
+        "if (Test-Path $t) { Remove-Item -Path $t -Recurse -Force -ErrorAction SilentlyContinue } }; "
+        "Write-Output 'Deep cleanup done.'"
+    )
+    res = _run_powershell(script)
+    if "deep cleanup done" in res.lower() or not res.strip():
+        return "Curățarea avansată a fost pornită (Windows.old, dump-uri, log-uri CBS)."
+    return res
+
+
+def _clear_cache_paths(paths: List[str], success_message: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    script = (
+        "$targets = @(" + ", ".join(f"'{p}'" for p in paths) + "); "
+        "foreach ($t in $targets) { "
+        "if (Test-Path $t) { Remove-Item -Path $t -Recurse -Force -ErrorAction SilentlyContinue } }; "
+        "Write-Output 'Cache cleared.'"
+    )
+    res = _run_powershell(script)
+    if "cache cleared" in res.lower() or not res.strip():
+        return success_message
+    return res
+
+
+def clear_d3dshader_cache(profile_name: str) -> str:
+    return _clear_cache_paths(
+        [r"$env:LOCALAPPDATA\D3DSCache"],
+        "Cache-ul de shadere Direct3D a fost șters.",
+    )
+
+
+def disable_nvidia_telemetry(profile_name: str) -> str:
+    set_windows_service_state("NvTelemetryContainer", False)
+    return "Telemetria NVIDIA a fost dezactivată."
+
+
+def disable_nvidia_ansel(profile_name: str) -> str:
+    res = _set_registry_dword(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\Ansel",
+        "Enable",
+        0,
+    )
+    return "Ansel (overlay NVIDIA) a fost dezactivat." if "success" in res.lower() else res
+
+
+def disable_nvidia_shadowplay(profile_name: str) -> str:
+    res = _set_registry_dword(
+        r"HKCU\Software\NVIDIA Corporation\Global\ShadowPlay",
+        "NVSPCAPS",
+        0,
+    )
+    return "Înregistrarea instantanee NVIDIA (ShadowPlay) a fost dezactivată." if "success" in res.lower() else res
+
+
+def disable_amd_relive(profile_name: str) -> str:
+    res = _set_registry_dword(r"HKCU\Software\AMD\CN\Overlay", "Enable", 0)
+    return "AMD ReLive / Radeon Overlay a fost dezactivat." if "success" in res.lower() else res
+
+
+def disable_amd_telemetry(profile_name: str) -> str:
+    set_windows_service_state("AMDRSSrc", False)
+    return "Telemetria AMD a fost dezactivată."
+
+
+def clear_amd_shader_cache(profile_name: str) -> str:
+    return _clear_cache_paths(
+        [r"$env:LOCALAPPDATA\AMD\D3DSCache", r"C:\ProgramData\AMD\GLCache"],
+        "Cache-ul de shadere AMD a fost șters.",
+    )
+
+
+def disable_intel_telemetry(profile_name: str) -> str:
+    set_windows_service_state("IntelTelemetryService", False)
+    return "Telemetria Intel a fost dezactivată."
+
+
+def clear_intel_shader_cache(profile_name: str) -> str:
+    return _clear_cache_paths(
+        [r"$env:LOCALAPPDATA\Intel\ShaderCache", r"C:\ProgramData\Intel\ShaderCache"],
+        "Cache-ul de shadere Intel a fost șters.",
+    )
+
+
+def set_ultimate_performance(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_windows_command(
+        ["powercfg", "-duplicatescheme", "e9a42b02-d5df-448d-aa00-03f14749eb61"]
+    )
+    return "Planul Ultimate Performance a fost creat/activat."
+
+
+def disable_power_throttling(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _set_registry_dword(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling",
+        "DisablePowerThrottling",
+        1,
+    )
+    return "Power Throttling a fost dezactivat."
+
+
+def disable_fullscreen_optimizations(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _set_registry_dword(r"HKCU\System\GameConfigStore", "GameDVR_FSEBehaviorMode", 2)
+    _set_registry_dword(r"HKCU\System\GameConfigStore", "GameDVR_HonorUserFSEBehaviorMode", 1)
+    return "Fullscreen Optimizations a fost dezactivat."
+
+
+def clear_gpu_shader_caches(profile_name: str) -> str:
+    return _clear_cache_paths(
+        [
+            r"$env:LOCALAPPDATA\D3DSCache",
+            r"$env:LOCALAPPDATA\NVIDIA\DXCache",
+            r"$env:LOCALAPPDATA\AMD\DxCache",
+            r"$env:LOCALAPPDATA\Intel\ShaderCache",
+        ],
+        "Cache-urile shadere GPU au fost șterse.",
+    )
+
+
+def enable_trim(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_windows_command(["fsutil", "behavior", "set", "DisableDeleteNotify", "0"])
+    return "TRIM a fost activat pentru SSD."
+
+
+def disable_lastaccess_timestamp(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_windows_command(["fsutil", "behavior", "set", "disablelastaccess", "1"])
+    return "Timestamp-ul de acces la fișiere a fost dezactivat."
+
+
+def disable_8dot3_names(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_windows_command(["fsutil", "behavior", "set", "disable8dot3", "1"])
+    return "Numele de fișiere 8.3 au fost dezactivate."
+
+
+def empty_recycle_bin(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_powershell("Clear-RecycleBin -Force -ErrorAction SilentlyContinue")
+    return "Coșul de reciclare a fost golit."
+
+
+def disable_windows_spotlight(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+    for value in (
+        "SystemPaneSuggestionsEnabled",
+        "SilentInstalledAppsEnabled",
+        "PreInstalledAppsEnabled",
+        "OemPreInstalledAppsEnabled",
+    ):
+        _set_registry_dword(key, value, 0)
+    return "Windows Spotlight a fost dezactivat."
+
+
+def disable_search_highlights(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _set_registry_dword(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\SearchSettings",
+        "IsDynamicSearchAllowed",
+        0,
+    )
+    return "Evidențierea căutării Windows a fost dezactivată."
+
+
+def clear_clipboard_history(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_powershell(
+        "Remove-Item -Path \"$env:LOCALAPPDATA\\Microsoft\\Windows\\Clipboard\\*\" "
+        "-Force -ErrorAction SilentlyContinue"
+    )
+    return "Istoricul clipboard a fost șters."
+
+
+def disable_remote_assistance(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _set_registry_dword(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Remote Assistance",
+        "fAllowToGetHelp",
+        0,
+    )
+    return "Asistența la distanță a fost dezactivată."
+
+
+def disable_smbv1(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_powershell(
+        "Disable-WindowsOptionalFeature -Online -FeatureName smb1protocol -NoRestart "
+        "-ErrorAction SilentlyContinue"
+    )
+    return "SMBv1 a fost dezactivat."
+
+
+def set_dns_cloudflare(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_powershell(
+        "Get-NetAdapter -Physical | Set-DnsClientServerAddress "
+        "-ServerAddresses 1.1.1.1,1.0.0.1 -ErrorAction SilentlyContinue"
+    )
+    return "DNS-ul a fost setat la Cloudflare (1.1.1.1)."
+
+
+def disable_ipv6(profile_name: str) -> str:
+    if not _is_windows():
+        return "Funcție disponibilă doar pe Windows."
+    _run_powershell(
+        "Get-NetAdapter -Physical | Disable-NetAdapterBinding -ComponentID ms_tcpip6 "
+        "-ErrorAction SilentlyContinue"
+    )
+    return "IPv6 a fost dezactivat."
+
+
 HANDLERS = {
     "set_power_plan": set_power_plan,
     "disable_hibernation": disable_hibernation,
@@ -1650,7 +2798,11 @@ HANDLERS = {
     "disable_animations": disable_animations,
     "disable_telemetry": disable_telemetry,
     "clean_prefetch": clean_prefetch,
-    "optimize_nagle": optimize_nagle,
+    "disable_spectre_meltdown": disable_spectre_meltdown,
+    "enable_msi_mode": enable_msi_mode,
+    "disable_core_parking": disable_core_parking,
+    "optimize_nagle": optimize_network_gaming_mode,
+    "optimize_network_gaming_mode": optimize_network_gaming_mode,
     "disable_background_apps": disable_background_apps,
     "reduce_startup_delay": reduce_startup_delay,
     "reduce_menu_delay": reduce_menu_delay,
@@ -1660,6 +2812,7 @@ HANDLERS = {
     "disable_widgets": disable_widgets,
     "disable_notifications": disable_notifications,
     "disable_web_search": disable_web_search,
+    "disable_copilot_widgets_bing": disable_copilot_widgets_bing,
     "enable_search_indexing": enable_search_indexing,
     "enable_hags": enable_hags,
     "remove_bloatware": remove_bloatware,
@@ -1668,15 +2821,196 @@ HANDLERS = {
     "disable_search_indexing": disable_search_indexing,
     "disable_sysmain": disable_sysmain,
     "create_restore_point": create_restore_point,
+    "disable_vbs": disable_vbs,
+    "disable_dynamic_tick": disable_dynamic_tick,
+    "set_win32_priority": set_win32_priority,
+    "disable_gamedvr": disable_gamedvr,
+    "disable_memory_compression": disable_memory_compression,
+    "dism_component_cleanup": dism_component_cleanup,
+    "clean_windows_update_cache": clean_windows_update_cache,
+    "rebuild_icon_cache": rebuild_icon_cache,
+    "flush_dns_reset_network": flush_dns_reset_network,
+    "set_tcp_autotuning": set_tcp_autotuning,
+    "disable_tips_suggestions": disable_tips_suggestions,
+    "disable_activity_history": disable_activity_history,
+    "disable_fast_startup": disable_fast_startup,
+    "disable_cortana": disable_cortana,
+    "deeper_cleanup": deeper_cleanup,
+    "clear_d3dshader_cache": clear_d3dshader_cache,
+    "disable_nvidia_telemetry": disable_nvidia_telemetry,
+    "disable_nvidia_ansel": disable_nvidia_ansel,
+    "disable_nvidia_shadowplay": disable_nvidia_shadowplay,
+    "disable_amd_relive": disable_amd_relive,
+    "disable_amd_telemetry": disable_amd_telemetry,
+    "clear_amd_shader_cache": clear_amd_shader_cache,
+    "disable_intel_telemetry": disable_intel_telemetry,
+    "clear_intel_shader_cache": clear_intel_shader_cache,
+    "set_ultimate_performance": set_ultimate_performance,
+    "disable_power_throttling": disable_power_throttling,
+    "disable_fullscreen_optimizations": disable_fullscreen_optimizations,
+    "clear_gpu_shader_caches": clear_gpu_shader_caches,
+    "enable_trim": enable_trim,
+    "disable_lastaccess_timestamp": disable_lastaccess_timestamp,
+    "disable_8dot3_names": disable_8dot3_names,
+    "empty_recycle_bin": empty_recycle_bin,
+    "disable_windows_spotlight": disable_windows_spotlight,
+    "disable_search_highlights": disable_search_highlights,
+    "show_file_extensions": show_file_extensions,
+    "disable_recent_items_tracking": disable_recent_items_tracking,
+    "clear_clipboard_history": clear_clipboard_history,
+    "disable_remote_assistance": disable_remote_assistance,
+    "disable_smbv1": disable_smbv1,
+    "set_dns_cloudflare": set_dns_cloudflare,
+    "disable_ipv6": disable_ipv6,
 }
 
 
 _BACKUP_DIR = Path(os.environ.get("PROGRAMDATA", Path.home())) / "VATRIXTweaker" / "backups"
+_REVERSIBLE_REGISTRY_VALUES: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "telemetry": (
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry"),
+        ("HKCU", r"Software\Microsoft\Siuf\Rules", "NumberOfSIUFInPeriod"),
+    ),
+    "transparency": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency"),
+    ),
+    "shadows": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ListviewShadow"),
+    ),
+    "background_apps": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled"),
+    ),
+    "startup_delay": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec"),
+    ),
+    "menu_delay": (
+        ("HKCU", r"Control Panel\Desktop", "MenuShowDelay"),
+    ),
+    "visual_effects": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting"),
+    ),
+    "taskbar_animations": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAnimations"),
+    ),
+    "window_animations": (
+        ("HKCU", r"Control Panel\Desktop\WindowMetrics", "MinAnimate"),
+    ),
+    "widgets": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarDa"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests"),
+    ),
+    "notifications": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\PushNotifications", "ToastEnabled"),
+    ),
+    "web_search": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled"),
+        ("HKCU", r"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"),
+    ),
+    "copilot_widgets_bing": (
+        ("HKCU", r"Software\Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowCopilotButton"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarDa"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled"),
+        ("HKCU", r"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"),
+    ),
+    "hags": (
+        ("HKLM", r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode"),
+    ),
+    "game_mode": (
+        ("HKCU", r"Software\Microsoft\GameBar", "AutoGameModeEnabled"),
+        ("HKCU", r"Software\Microsoft\GameBar", "AllowAutoGameMode"),
+    ),
+    "gamebar": (
+        ("HKCU", r"Software\Microsoft\GameConfigStore", "GameDVR_Enabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled"),
+    ),
+    "animations": (
+        ("HKCU", r"Control Panel\Desktop\WindowMetrics", "MinAnimate"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAnimations"),
+        ("HKCU", r"Control Panel\Desktop", "UserPreferencesMask"),
+    ),
+    "win32_priority": (
+        ("HKLM", r"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation"),
+    ),
+    "disable_gamedvr": (
+        ("HKCU", r"System\GameConfigStore", "GameDVR"),
+        ("HKCU", r"System\GameConfigStore", "GameDVR_FSEBehaviorMode"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled"),
+    ),
+    "disable_vbs": (
+        ("HKLM", r"SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity"),
+        ("HKLM", r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled"),
+    ),
+    "disable_power_throttling": (
+        ("HKLM", r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "DisablePowerThrottling"),
+    ),
+    "disable_fullscreen_optimizations": (
+        ("HKCU", r"System\GameConfigStore", "GameDVR_FSEBehaviorMode"),
+        ("HKCU", r"System\GameConfigStore", "GameDVR_HonorUserFSEBehaviorMode"),
+    ),
+    "disable_tips": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SilentInstalledAppsEnabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SystemPaneSuggestionsEnabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SoftLandingEnabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338389Enabled"),
+    ),
+    "disable_activity_history": (
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\System", "EnableActivityFeed"),
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\System", "PublishUserActivities"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ActivityFeed", "Enabled"),
+    ),
+    "disable_fast_startup": (
+        ("HKLM", r"SYSTEM\CurrentControlSet\Control\Session Manager\Power", "HiberbootEnabled"),
+    ),
+    "disable_cortana": (
+        ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled"),
+    ),
+    "disable_windows_spotlight": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SystemPaneSuggestionsEnabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SilentInstalledAppsEnabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "PreInstalledAppsEnabled"),
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "OemPreInstalledAppsEnabled"),
+    ),
+    "disable_search_highlights": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchAllowed"),
+    ),
+    "show_file_extensions": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "HideFileExt"),
+    ),
+    "disable_recent_items_tracking": (
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_TrackDocs"),
+    ),
+    "disable_remote_assistance": (
+        ("HKLM", r"SYSTEM\CurrentControlSet\Control\Remote Assistance", "fAllowToGetHelp"),
+    ),
+}
 _BACKUP_KEYS = {
     "hkcu_desktop": r"HKCU\Control Panel\Desktop",
     "hkcu_explorer": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
     "hkcu_gamebar": r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR",
     "hklm_telemetry": r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+    "hklm_network_profile": r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
+    "hklm_tcp_interfaces": r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces",
+    "hklm_cpu_mitigations": r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
+    "hklm_power_schemes": r"HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes",
+    "hklm_deviceguard": r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard",
+    "hklm_prioritycontrol": r"HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl",
+    "hkcu_gameconfigstore": r"HKCU\System\GameConfigStore",
+    "hkcu_contentdelivery": r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+    "hklm_policies_system": r"HKLM\SOFTWARE\Policies\Microsoft\Windows\System",
+    "hklm_sessionmanager_power": r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+    "hklm_windows_search": r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search",
+    "hkcu_search": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search",
+    "hkcu_activityfeed": r"HKCU\Software\Microsoft\Windows\CurrentVersion\ActivityFeed",
+    "hklm_nvidia_ansel": r"HKLM\SOFTWARE\NVIDIA Corporation\Global\Ansel",
+    "hkcu_nvidia_shadowplay": r"HKCU\Software\NVIDIA Corporation\Global\ShadowPlay",
+    "hkcu_amd_overlay": r"HKCU\Software\AMD\CN\Overlay",
+    "hklm_powerthrottling": r"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling",
+    "hklm_remoteassistance": r"HKLM\SYSTEM\CurrentControlSet\Control\Remote Assistance",
+    "hkcu_searchsettings": r"HKCU\Software\Microsoft\Windows\CurrentVersion\SearchSettings",
+    "hkcu_clipboard": r"HKCU\Software\Microsoft\Clipboard",
 }
 
 
@@ -1739,3 +3073,255 @@ def apply_profile(
             progress_callback(completed, total, action["label"], outcome)
 
     return results
+
+
+@dataclass(frozen=True)
+class OptimizationRun:
+    profile: str
+    action_ids: list[str]
+    results: list[str]
+    before: list[dict[str, Any]]
+    after: list[dict[str, Any]]
+    revertible_action_ids: list[str]
+    non_revertible_action_ids: list[str]
+
+
+@dataclass(frozen=True)
+class OptimizationRestoreResult:
+    restored_values: int
+    unchanged_values: int
+    conflict_values: int
+    failed_values: int
+
+    @property
+    def complete(self) -> bool:
+        return self.conflict_values == 0 and self.failed_values == 0
+
+
+def _registry_spec_key(spec: tuple[str, str, str]) -> tuple[str, str, str]:
+    return spec[0], spec[1].casefold(), spec[2].casefold()
+
+
+def _encode_registry_data(value: Any) -> dict[str, Any]:
+    if isinstance(value, bytes):
+        return {"encoding": "base64", "value": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, (str, int)) or (
+        isinstance(value, list) and all(isinstance(item, str) for item in value)
+    ):
+        return {"encoding": "json", "value": value}
+    raise TypeError(f"Unsupported registry value type: {type(value).__name__}.")
+
+
+def _decode_registry_data(payload: Any) -> Any:
+    if not isinstance(payload, dict):
+        raise ValueError("Registry value data is invalid.")
+    encoding = payload.get("encoding")
+    value = payload.get("value")
+    if encoding == "base64" and isinstance(value, str):
+        try:
+            return base64.b64decode(value, validate=True)
+        except ValueError as exc:
+            raise ValueError("Registry binary data is invalid.") from exc
+    if encoding == "json" and (
+        isinstance(value, (str, int))
+        or (isinstance(value, list) and all(isinstance(item, str) for item in value))
+    ):
+        return value
+    raise ValueError("Registry value data is invalid.")
+
+
+def _registry_root(hive: str) -> Any:
+    if hive == "HKCU":
+        return winreg.HKEY_CURRENT_USER
+    if hive == "HKLM":
+        return winreg.HKEY_LOCAL_MACHINE
+    raise ValueError(f"Unsupported registry hive: {hive}.")
+
+
+def _read_registry_snapshot(spec: tuple[str, str, str]) -> dict[str, Any]:
+    hive, path, name = spec
+    try:
+        with winreg.OpenKey(
+            _registry_root(hive), path, 0, winreg.KEY_QUERY_VALUE
+        ) as key:
+            value, value_type = winreg.QueryValueEx(key, name)
+        return {
+            "hive": hive,
+            "path": path,
+            "name": name,
+            "captured": True,
+            "present": True,
+            "type": value_type,
+            "data": _encode_registry_data(value),
+        }
+    except FileNotFoundError:
+        return {
+            "hive": hive,
+            "path": path,
+            "name": name,
+            "captured": True,
+            "present": False,
+            "type": None,
+            "data": None,
+        }
+    except (OSError, TypeError) as exc:
+        return {
+            "hive": hive,
+            "path": path,
+            "name": name,
+            "captured": False,
+            "error": str(exc),
+        }
+
+
+def _capture_registry_values(
+    action_ids: Iterable[str],
+) -> list[dict[str, Any]]:
+    specs = {
+        _registry_spec_key(spec): spec
+        for action_id in action_ids
+        for spec in _REVERSIBLE_REGISTRY_VALUES.get(action_id, ())
+    }
+    return [_read_registry_snapshot(spec) for spec in specs.values()]
+
+
+def apply_profile_with_undo(
+    profile_name: str,
+    selected_ids: Iterable[str],
+    progress_callback: Optional[Callable[[int, int, str, str], None]] = None,
+) -> OptimizationRun:
+    action_ids = list(dict.fromkeys(selected_ids))
+    before = _capture_registry_values(action_ids)
+    results = apply_profile(profile_name, action_ids, progress_callback)
+    after = _capture_registry_values(action_ids)
+
+    before_by_key = {
+        _registry_spec_key((item["hive"], item["path"], item["name"])): item
+        for item in before
+    }
+    after_by_key = {
+        _registry_spec_key((item["hive"], item["path"], item["name"])): item
+        for item in after
+    }
+    revertible_action_ids = [
+        action_id
+        for action_id in action_ids
+        if action_id in _REVERSIBLE_REGISTRY_VALUES
+        and all(
+            before_by_key.get(_registry_spec_key(spec), {}).get("captured") is True
+            and after_by_key.get(_registry_spec_key(spec), {}).get("captured") is True
+            for spec in _REVERSIBLE_REGISTRY_VALUES[action_id]
+        )
+    ]
+    non_revertible_action_ids = [
+        action_id for action_id in action_ids
+        if action_id not in revertible_action_ids
+    ]
+    return OptimizationRun(
+        profile=profile_name,
+        action_ids=action_ids,
+        results=results,
+        before=before,
+        after=after,
+        revertible_action_ids=revertible_action_ids,
+        non_revertible_action_ids=non_revertible_action_ids,
+    )
+
+
+def restore_optimization_run(
+    action_ids: Iterable[str],
+    before: list[dict[str, Any]],
+    after: list[dict[str, Any]],
+) -> OptimizationRestoreResult:
+    if not isinstance(before, list) or not isinstance(after, list):
+        raise ValueError("Saved registry snapshots are invalid.")
+    supported_ids = list(dict.fromkeys(action_ids))
+    allowed_specs = {
+        _registry_spec_key(spec): spec
+        for action_id in supported_ids
+        for spec in _REVERSIBLE_REGISTRY_VALUES.get(action_id, ())
+    }
+    if not allowed_specs:
+        raise ValueError("This optimization run has no supported registry values to restore.")
+
+    def index_snapshot(
+        snapshot: list[dict[str, Any]],
+    ) -> dict[tuple[str, str, str], dict[str, Any]]:
+        indexed = {}
+        for item in snapshot:
+            if not isinstance(item, dict):
+                raise ValueError("Saved registry snapshot is invalid.")
+            identity = (item.get("hive"), item.get("path"), item.get("name"))
+            if not all(isinstance(part, str) for part in identity):
+                raise ValueError("Saved registry snapshot is invalid.")
+            key = _registry_spec_key(identity)
+            if key not in allowed_specs or key in indexed:
+                raise ValueError("Saved registry snapshot contains an unsupported value.")
+            if not isinstance(item.get("captured"), bool):
+                raise ValueError("Saved registry snapshot is invalid.")
+            if item["captured"]:
+                if not isinstance(item.get("present"), bool):
+                    raise ValueError("Saved registry snapshot is invalid.")
+                if item["present"]:
+                    if not isinstance(item.get("type"), int):
+                        raise ValueError("Saved registry snapshot is invalid.")
+                    _decode_registry_data(item.get("data"))
+            indexed[key] = item
+        return indexed
+
+    before_by_key = index_snapshot(before)
+    after_by_key = index_snapshot(after)
+    restored = unchanged = conflicts = failures = 0
+
+    for key, spec in allowed_specs.items():
+        old = before_by_key.get(key)
+        applied = after_by_key.get(key)
+        if (
+            old is None
+            or applied is None
+            or not old.get("captured")
+            or not applied.get("captured")
+        ):
+            failures += 1
+            continue
+        try:
+            current = _read_registry_snapshot(spec)
+        except (OSError, TypeError):
+            failures += 1
+            continue
+        if not current.get("captured"):
+            failures += 1
+            continue
+        if current == old:
+            unchanged += 1
+            continue
+        if current != applied:
+            conflicts += 1
+            continue
+
+        hive, path, name = spec
+        try:
+            if old["present"]:
+                value = _decode_registry_data(old["data"])
+                with winreg.CreateKeyEx(
+                    _registry_root(hive), path, 0, winreg.KEY_SET_VALUE
+                ) as key_handle:
+                    winreg.SetValueEx(key_handle, name, 0, old["type"], value)
+            else:
+                try:
+                    with winreg.OpenKey(
+                        _registry_root(hive), path, 0, winreg.KEY_SET_VALUE
+                    ) as key_handle:
+                        winreg.DeleteValue(key_handle, name)
+                except FileNotFoundError:
+                    pass
+            restored += 1
+        except (OSError, TypeError):
+            failures += 1
+
+    return OptimizationRestoreResult(
+        restored_values=restored,
+        unchanged_values=unchanged,
+        conflict_values=conflicts,
+        failed_values=failures,
+    )
