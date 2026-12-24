@@ -1,11 +1,14 @@
 <p align="center">
-  <h1 align="center">VATRIXTweaker v1.3</h1>
-  <img src="https://readme-typing-svg.demolab.com?font=Fira+Code&weight=600&size=20&pause=1300&color=58A6FF&center=true&vCenter=true&width=760&height=55&lines=Tune+Windows+for+gaming;Monitor+system+load;Investigate+stutters" alt="Animated VATRIXTweaker v1.3 tagline" />
+  <img width="100%" src="https://capsule-render.vercel.app/api?type=waving&color=0:0A2342,50:0B8EC7,100:9D4EDD&height=190&section=header&text=VATRIXTweaker%20v1.3&fontSize=42&fontColor=FFFFFF&animation=fadeIn&fontAlignY=38&desc=Windows%20Gaming%20Tweaker&descAlignY=60&descSize=18" alt="Animated gradient banner for VATRIXTweaker v1.3" />
+</p>
+
+<p align="center">
+  <img src="https://readme-typing-svg.demolab.com?font=Fira+Code&weight=700&size=20&pause=1100&color=58A6FF&center=true&vCenter=true&width=780&height=50&lines=Tune+Windows+for+gaming;Monitor+hardware+live;Investigate+game+stutters" alt="Animated VATRIXTweaker feature tagline" />
 </p>
 
 <p align="center">
   <a href="https://github.com/David-2012-13/VATRIX-Tweaker/releases/download/v1.3/VATRIXTweaker.exe">
-    <img src="https://img.shields.io/badge/Download-VATRIXTweaker%20v1.3-2ea44f?style=for-the-badge" alt="Download VATRIXTweaker v1.3" />
+    <img src="https://img.shields.io/badge/Download-v1.3-2ea44f?style=for-the-badge" alt="Download VATRIXTweaker v1.3" />
   </a>
   <a href="https://www.virustotal.com/gui/file/c194818b573146867aa0908af26156d5f87794e69ee02da92734816d9b4a8702">
     <img src="https://img.shields.io/badge/VirusTotal-Scan-394EFF?style=for-the-badge&logo=virustotal" alt="VirusTotal scan for the v1.3 release" />
