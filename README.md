@@ -1,51 +1,50 @@
-# VATRIXTweaker 1.4
+<p align="center">
+  <h1 align="center">VATRIXTweaker v1.3</h1>
+  <img src="https://readme-typing-svg.demolab.com?font=Fira+Code&weight=600&size=20&pause=1300&color=58A6FF&center=true&vCenter=true&width=760&height=55&lines=Tune+Windows+for+gaming;Monitor+system+load;Investigate+stutters" alt="Animated VATRIXTweaker v1.3 tagline" />
+</p>
 
-Tune Windows for gaming, keep an eye on system load, and investigate stutters with practical diagnostics and reversible settings. VATRIXTweaker can help reduce unnecessary background activity, but results depend on your PC and it does not promise a specific FPS or 1% low improvement.
+<p align="center">
+  <a href="https://github.com/David-2012-13/VATRIX-Tweaker/releases/download/v1.3/VATRIXTweaker.exe">
+    <img src="https://img.shields.io/badge/Download-VATRIXTweaker%20v1.3-2ea44f?style=for-the-badge" alt="Download VATRIXTweaker v1.3" />
+  </a>
+  <a href="https://www.virustotal.com/gui/file/c194818b573146867aa0908af26156d5f87794e69ee02da92734816d9b4a8702">
+    <img src="https://img.shields.io/badge/VirusTotal-Scan-394EFF?style=for-the-badge&logo=virustotal" alt="VirusTotal scan for the v1.3 release" />
+  </a>
+</p>
 
-<!-- Replace the release owner/repository and VirusTotal SHA-256 placeholders before publishing. -->
-[![Download Latest Release (v1.4)](https://img.shields.io/badge/Download-Latest%20Release%20v1.4-2ea44f?style=for-the-badge)](https://github.com/YOUR_GITHUB_OWNER/VATRIXTweaker/releases/latest)
-[![VirusTotal Scan](https://img.shields.io/badge/VirusTotal-Scan%20Release-394EFF?style=for-the-badge&logo=virustotal)](https://www.virustotal.com/gui/file/YOUR_RELEASE_SHA256)
+VATRIXTweaker v1.3 brings Windows tuning and practical system diagnostics together in one app. It can help reduce unnecessary background activity and make Windows feel more responsive, but results vary by PC and it does not promise a specific FPS or 1% low improvement.
 
 ## Main Features
 
 | Feature | What it does |
 | --- | --- |
-| **Live Hardware Monitor** | Displays CPU and per-core usage, memory use, and disk read/write activity. Additional sensor readings are available when the hardware sensor helper and the sensor are supported. |
-| **Stutter Detective** | Keeps a rolling 60-second sample buffer in memory. Capture a stutter to collect 10 more samples and review CPU load, the busiest CPU core, RAM pressure, disk activity, and possible background-process suspects. |
-| **Hardware-aware profiles** | Includes Low-end PC, Gaming PC, Office PC, Custom, and a Pre-2010 laptop profile. Hardware recommendations use detected system information to suggest relevant actions. |
-| **Optimization categories** | Select individual Windows tweaks across CPU & power, GPU & drivers, RAM & processes, Network, Storage & cleanup, Apps & startup, and Windows & interface. |
-| **History & one-click Revert** | Review recent optimization runs and restore supported registry changes from a run. Revert skips values that have changed since the tweak was applied. |
-| **Auto-Game Booster and System Tray** | When enabled, detects supported or user-configured game processes, temporarily enables Windows Game Mode and turns off background Game DVR capture. Optional per-game priority changes can be configured. The booster attempts to restore saved Windows settings and process priorities when it stops or no game remains. The app can remain available in the system tray. |
-| **Dark and Light themes** | Switch between the two interface themes; the selection is saved locally. |
-| **Windows management tools** | Includes startup and installed-app management, a WinGet app catalog, service controls, a read-only storage analyzer, and a Windows repair assistant for checks and confirmed SFC/DISM repairs. |
+| **Live Hardware Monitor** | Shows live graphs and available hardware readings through LibreHardwareMonitor, with Windows readings as a fallback when needed. |
+| **Stutter Detective** | Keeps a local 60-second sample buffer and adds 10 seconds after you capture a stutter. It reviews CPU, RAM, disk activity, and possible background-process suspects. These are clues, not proof that a process caused a hitch. |
+| **Optimization categories** | Offers tweaks for CPU, GPU, RAM, Windows, networking, storage, gaming, security, and peripherals. Choose the settings you want to apply. |
+| **PC profiles** | Includes Low-end PC, Gaming PC, and Office PC profiles to group relevant Windows settings. |
+| **History & Revert** | Keeps a record of optimization runs and can restore supported settings from a run. Revert does not automatically undo every action, such as file cleanup, app removal, or service changes. |
+| **System Tray & Game Booster** | Can stay available in the system tray, run periodic maintenance, and activate Game Booster when a game starts. |
+| **Animated interface** | Uses animated page transitions, a fade when changing themes, smooth scrolling, and animated hover and selection states. Switch between Dark and Light themes. |
+| **Windows tools** | Includes WinGet, startup management, installed-app management, and Windows service controls. |
 
-### Stutter Detective: what it can and cannot tell you
+### Stutter Detective limits
 
-The report points out resource pressure and processes that may be worth checking. These are clues, not proof that a process caused a stutter. Stutter Detective does not measure FPS, frame times, GPU load, temperatures, or network latency directly, so it cannot confirm or calculate 1% lows.
+Stutter Detective helps point out CPU, memory, disk, and process activity that may be worth checking. It does not directly measure FPS, frame times, GPU load, temperatures, or network latency, so it cannot confirm the cause of a stutter or calculate 1% lows.
 
 ## Installation and Quick Start
 
-1. Download `VATRIXTweaker_WebView.exe` from the [latest release](https://github.com/YOUR_GITHUB_OWNER/VATRIXTweaker/releases/latest).
-2. Start the app. If Microsoft Edge WebView2 Runtime is missing, VATRIXTweaker offers to open Microsoft's download page. Install the runtime and start the app again.
-3. Right-click the executable, choose **Run as Administrator**, and approve the Windows UAC prompt. Review the selected tweaks before applying them.
-
-**Requirements:** Windows 10 or Windows 11, 64-bit. WebView2 Runtime is required for the WebView interface. WinGet features also require Microsoft's App Installer/WinGet; the app provides setup guidance if it is unavailable.
-
-### Build from source
-
-From the project directory, run:
-
-```bat
-build_webview.bat
-```
-
-The script installs the WebView build dependencies and creates `dist\VATRIXTweaker_WebView.exe`.
+1. Download **[VATRIXTweaker.exe](https://github.com/David-2012-13/VATRIX-Tweaker/releases/download/v1.3/VATRIXTweaker.exe)** from the v1.3 release.
+2. Right-click the file and choose **Run as Administrator**, then approve the Windows UAC prompt.
+3. Choose a profile or review the individual tweaks, then apply the settings you want. Open Stutter Detective if you want to investigate a hitch.
 
 ## Safety and Transparency
 
-- **Open source:** The complete VATRIXTweaker-authored source is 100% open source under the MIT license. Third-party components keep their own licenses and notices; see `LICENSE.txt` and `hardware_monitor_helper\licenses\`.
-- **Per-run Revert:** History records optimization runs. Revert can restore supported registry values and skips values changed after the run. App removals, file cleanup, service changes, and other external actions cannot all be undone automatically.
-- **Local diagnostics:** Stutter samples are held in memory while the app runs; capture data is not written to a diagnostic file.
-- **Review before applying:** Some advanced tweaks can change Windows security or service settings. Read the selected actions and confirm any high-impact operation. Presets do not remove Microsoft Defender, the firewall, or Windows Update.
-- **SmartScreen:** The release executable is not signed with a paid, trusted public code-signing certificate, so Windows SmartScreen may show a warning, especially on a first download. Only continue if the file came from the official project release and you have checked the VirusTotal result for that exact release. To proceed, select **More info** and then **Run anyway**.
-- **No FPS promises:** Windows tweaks can change background load or responsiveness, but their effects vary by hardware, drivers, games, and workload. VATRIXTweaker does not guarantee higher FPS or better 1% lows.
+- **Open source:** The project source is published under the MIT License. See [LICENSE.txt](LICENSE.txt).
+- **Local diagnostics:** Hardware readings and Stutter Detective samples are used locally by the app. The 60-second sample buffer is kept in memory while the app runs.
+- **Revert limits:** Revert restores supported saved Windows settings. It cannot automatically reverse every cleanup, app removal, service operation, or other system action.
+- **SmartScreen:** Windows SmartScreen may show a warning because the release executable does not have a paid, publicly trusted code-signing certificate. Download the file from this official release, then select **More info** -> **Run anyway** if you want to continue.
+- **No FPS promises:** Results depend on your hardware, drivers, games, and workload. VATRIXTweaker does not guarantee higher FPS or improved 1% lows.
+
+---
+
+<p align="center"><sub>VATRIXTweaker v1.3 | Windows tuning and diagnostics for gamers</sub></p>
